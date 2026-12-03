@@ -1,0 +1,8 @@
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+python-multipart>=0.0.12
+pystray>=0.19.5
+Pillow>=10.4.0
+qrcode>=8.0
+watchdog>=5.0.0
+pyperclip>=1.9.0

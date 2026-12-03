@@ -1,0 +1,1279 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime
+import hashlib
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import mimetypes
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import threading
+from typing import Any
+from urllib.parse import quote
+import uuid
+
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from PIL import Image, ImageDraw, ImageGrab, ImageOps, PngImagePlugin
+from pydantic import BaseModel
+import pyperclip
+import pystray
+import qrcode
+import uvicorn
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
+
+# ==============================================================================
+# Pfade & Logging (immer relativ zum Skript-Ordner, damit Autostart sicher läuft)
+# ==============================================================================
+
+APP_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = APP_DIR / "config.json"
+OUTBOX_TEXTS_PATH = APP_DIR / "outbox_texts.json"
+LOG_PATH = APP_DIR / "wlan_bruecke.log"
+
+logger = logging.getLogger("wlan_bruecke")
+logger.setLevel(logging.INFO)
+_file_handler = RotatingFileHandler(
+    LOG_PATH, maxBytes=1_000_000, backupCount=2, encoding="utf-8"
+)
+_file_handler.setFormatter(
+    logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+)
+logger.addHandler(_file_handler)
+
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
+IGNORED_FILENAMES = {"desktop.ini", "thumbs.db", ".ds_store"}
+IGNORED_SUFFIXES = {".tmp", ".part", ".crdownload", ".download"}
+
+
+# ==============================================================================
+# Konfiguration
+# ==============================================================================
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "host": "0.0.0.0",
+    "port": 8765,
+    "token": "",
+    "override_ip": "",
+    "base_dir": str(Path.home() / "WLAN-Bruecke"),
+    "strip_exif": True,
+    "resize_images": False,
+    "max_image_px": 2000,
+    "jpeg_quality": 88,
+    "archive_sent_outbox": True,
+    "incoming_text_to_clipboard": True,
+    "open_folder_on_session_end": False,
+}
+
+
+class ConfigManager:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self.data: dict[str, Any] = {}
+        self.load_or_create()
+
+    def load_or_create(self) -> None:
+        with self._lock:
+            changed = False
+            if self.path.exists():
+                try:
+                    loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    logger.error("Fehler beim Lesen von config.json: %s", exc)
+                    loaded = {}
+            else:
+                loaded = {}
+                changed = True
+
+            merged = dict(DEFAULT_CONFIG)
+            merged.update(loaded)
+
+            if not merged.get("token"):
+                merged["token"] = secrets.token_urlsafe(24)
+                changed = True
+
+            self.data = merged
+            if changed:
+                self._write_unlocked()
+
+            self.ensure_directories()
+
+    def _write_unlocked(self) -> None:
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        os.replace(tmp, self.path)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            return self.data.get(key, default)
+
+    def set(self, key: str, value: Any) -> None:
+        with self._lock:
+            self.data[key] = value
+            self._write_unlocked()
+
+    def toggle(self, key: str) -> bool:
+        with self._lock:
+            new_val = not bool(self.data.get(key, False))
+            self.data[key] = new_val
+            self._write_unlocked()
+            return new_val
+
+    @property
+    def base_dir(self) -> Path:
+        return Path(self.get("base_dir"))
+
+    @property
+    def inbox_dir(self) -> Path:
+        return self.base_dir / "Vom-Handy"
+
+    @property
+    def outbox_dir(self) -> Path:
+        return self.base_dir / "An-Handy"
+
+    @property
+    def outbox_sent_dir(self) -> Path:
+        return self.outbox_dir / "Gesendet"
+
+    def ensure_directories(self) -> None:
+        self.inbox_dir.mkdir(parents=True, exist_ok=True)
+        self.outbox_dir.mkdir(parents=True, exist_ok=True)
+        self.outbox_sent_dir.mkdir(parents=True, exist_ok=True)
+
+
+config = ConfigManager(CONFIG_PATH)
+
+
+# ==============================================================================
+# Hilfsfunktionen (Netzwerk, Dateinamen, Bildverarbeitung)
+# ==============================================================================
+
+def get_local_ipv4_candidates() -> list[str]:
+    ips: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if not ip.startswith("127.") and ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.168.1.1", 80))
+            hint = s.getsockname()[0]
+            if not hint.startswith("127.") and hint not in ips:
+                ips.append(hint)
+    except OSError:
+        pass
+
+    def priority(ip: str) -> tuple[int, str]:
+        if ip.startswith("192.168."):
+            return (0, ip)
+        if re.match(r"^172\.(1[6-9]|2\d|3[0-1])\.", ip):
+            return (1, ip)
+        if ip.startswith("10."):
+            return (2, ip)
+        return (3, ip)
+
+    ips.sort(key=priority)
+    return ips or ["127.0.0.1"]
+
+
+def get_preferred_ip() -> str:
+    override = str(config.get("override_ip", "")).strip()
+    if override:
+        return override
+    return get_local_ipv4_candidates()[0]
+
+
+def sanitize_name(value: str, fallback: str = "datei") -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value.strip())
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = cleaned.strip("._")
+    return cleaned[:100] if cleaned else fallback
+
+
+def unique_target_path(
+    directory: Path,
+    original_filename: str,
+    prefix: str = "",
+    force_numbering: bool = False,
+) -> Path:
+    orig = Path(original_filename or "upload.bin")
+    ext = re.sub(r"[^a-zA-Z0-9.]", "", orig.suffix.lower())[:12]
+    stem = sanitize_name(orig.stem, fallback="datei")
+
+    if prefix:
+        base_stem = sanitize_name(prefix, fallback="serie")
+        force_numbering = True
+    else:
+        base_stem = stem
+
+    if force_numbering:
+        idx = 1
+        while True:
+            candidate = directory / f"{base_stem}_{idx:03d}{ext}"
+            if not candidate.exists():
+                return candidate
+            idx += 1
+
+    candidate = directory / f"{base_stem}{ext}"
+    if not candidate.exists():
+        return candidate
+
+    idx = 1
+    while True:
+        candidate = directory / f"{base_stem}_{idx:03d}{ext}"
+        if not candidate.exists():
+            return candidate
+        idx += 1
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def process_image_file(
+    src_tmp: Path,
+    dst_tmp: Path,
+    ext: str,
+    strip_exif: bool,
+    resize: bool,
+    max_px: int,
+    jpeg_quality: int,
+) -> None:
+    with Image.open(src_tmp) as img:
+        orig_exif = img.info.get("exif")
+        img = ImageOps.exif_transpose(img)
+
+        if resize and max_px > 0 and max(img.size) > max_px:
+            img.thumbnail((max_px, max_px), Image.Resampling.LANCZOS)
+
+        if ext in {".jpg", ".jpeg"}:
+            if img.mode not in ("RGB", "L"):
+                if img.mode in ("RGBA", "LA", "P"):
+                    rgba = img.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    img = bg
+                else:
+                    img = img.convert("RGB")
+            save_kwargs: dict[str, Any] = {
+                "format": "JPEG",
+                "quality": jpeg_quality,
+                "optimize": True,
+            }
+            if not strip_exif and orig_exif:
+                save_kwargs["exif"] = orig_exif
+            img.save(dst_tmp, **save_kwargs)
+
+        elif ext == ".png":
+            save_kwargs = {"format": "PNG", "optimize": True}
+            if strip_exif:
+                save_kwargs["pnginfo"] = PngImagePlugin.PngInfo()
+            img.save(dst_tmp, **save_kwargs)
+
+        elif ext == ".webp":
+            save_kwargs = {"format": "WEBP", "quality": jpeg_quality}
+            if not strip_exif and orig_exif:
+                save_kwargs["exif"] = orig_exif
+            img.save(dst_tmp, **save_kwargs)
+        else:
+            shutil.copy2(src_tmp, dst_tmp)
+
+
+def open_path_in_explorer(path: Path) -> None:
+    try:
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    except Exception as exc:
+        logger.error("Konnte Pfad nicht öffnen (%s): %s", path, exc)
+
+
+# ==============================================================================
+# WebSocket-Manager & Postausgang (Outbox)
+# ==============================================================================
+
+class WebSocketManager:
+    def __init__(self) -> None:
+        self._connections: set[WebSocket] = set()
+        self._loop: asyncio.AbstractEventLoop | None = None
+
+    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._connections.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._connections.discard(ws)
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        dead: list[WebSocket] = []
+        message = json.dumps(payload, ensure_ascii=False)
+        for ws in list(self._connections):
+            try:
+                await ws.send_text(message)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._connections.discard(ws)
+
+    def broadcast_threadsafe(self, payload: dict[str, Any]) -> None:
+        if self._loop and not self._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self.broadcast(payload), self._loop)
+
+
+ws_manager = WebSocketManager()
+
+
+class OutboxManager:
+    def __init__(self, texts_path: Path) -> None:
+        self.texts_path = texts_path
+        self._lock = threading.Lock()
+        self._texts: list[dict[str, Any]] = []
+        self._file_map: dict[str, Path] = {}
+        self._load_texts()
+
+    def _load_texts(self) -> None:
+        if self.texts_path.exists():
+            try:
+                self._texts = json.loads(self.texts_path.read_text(encoding="utf-8"))
+            except Exception:
+                self._texts = []
+
+    def _save_texts_unlocked(self) -> None:
+        tmp = self.texts_path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(self._texts, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        os.replace(tmp, self.texts_path)
+
+    def add_text(self, text: str) -> dict[str, Any]:
+        item = {
+            "id": f"txt_{uuid.uuid4().hex[:12]}",
+            "kind": "text",
+            "name": "Zwischenablage",
+            "mime": "text/plain; charset=utf-8",
+            "size": len(text.encode("utf-8")),
+            "text": text,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        with self._lock:
+            self._texts.insert(0, item)
+            self._save_texts_unlocked()
+        notify_outbox_changed()
+        return item
+
+    def _is_valid_outbox_file(self, path: Path) -> bool:
+        if not path.is_file():
+            return False
+        name_lower = path.name.lower()
+        if name_lower in IGNORED_FILENAMES or name_lower.startswith("."):
+            return False
+        if path.suffix.lower() in IGNORED_SUFFIXES:
+            return False
+        return True
+
+    def list_items(self) -> list[dict[str, Any]]:
+        outbox_dir = config.outbox_dir
+        outbox_dir.mkdir(parents=True, exist_ok=True)
+        items: list[dict[str, Any]] = []
+        new_file_map: dict[str, Path] = {}
+
+        with self._lock:
+            for t in self._texts:
+                items.append(dict(t))
+
+        file_entries: list[tuple[float, dict[str, Any], str, Path]] = []
+        for entry in outbox_dir.iterdir():
+            if not self._is_valid_outbox_file(entry):
+                continue
+            try:
+                with entry.open("rb"):
+                    pass
+                stat = entry.stat()
+            except OSError:
+                continue
+
+            item_id = "f_" + hashlib.sha1(entry.name.encode("utf-8")).hexdigest()[:16]
+            mime, _ = mimetypes.guess_type(entry.name)
+            mime = mime or "application/octet-stream"
+            kind = "image" if mime.startswith("image/") else "file"
+
+            file_item = {
+                "id": item_id,
+                "kind": kind,
+                "name": entry.name,
+                "mime": mime,
+                "size": stat.st_size,
+                "created_at": datetime.fromtimestamp(stat.st_mtime).isoformat(
+                    timespec="seconds"
+                ),
+            }
+            file_entries.append((stat.st_mtime, file_item, item_id, entry))
+
+        file_entries.sort(key=lambda x: x[0], reverse=True)
+        for _, file_item, item_id, entry in file_entries:
+            items.append(file_item)
+            new_file_map[item_id] = entry
+
+        with self._lock:
+            self._file_map = new_file_map
+
+        return items
+
+    def get_file_path(self, item_id: str) -> Path | None:
+        with self._lock:
+            path = self._file_map.get(item_id)
+        if path and path.exists():
+            return path
+        self.list_items()
+        with self._lock:
+            path = self._file_map.get(item_id)
+        return path if (path and path.exists()) else None
+
+    def get_text_item(self, item_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            for item in self._texts:
+                if item["id"] == item_id:
+                    return dict(item)
+        return None
+
+    def ack_item(self, item_id: str) -> bool:
+        with self._lock:
+            for idx, item in enumerate(self._texts):
+                if item["id"] == item_id:
+                    self._texts.pop(idx)
+                    self._save_texts_unlocked()
+                    notify_outbox_changed()
+                    return True
+
+        path = self.get_file_path(item_id)
+        if not path or not path.exists():
+            return False
+
+        try:
+            if config.get("archive_sent_outbox", True):
+                sent_dir = config.outbox_sent_dir
+                sent_dir.mkdir(parents=True, exist_ok=True)
+                target = unique_target_path(sent_dir, path.name)
+                shutil.move(str(path), str(target))
+            else:
+                path.unlink()
+        except OSError as exc:
+            logger.error("Fehler beim Aufräumen der Outbox-Datei %s: %s", path, exc)
+            return False
+
+        notify_outbox_changed()
+        return True
+
+    def count(self) -> int:
+        return len(self.list_items())
+
+
+outbox_manager = OutboxManager(OUTBOX_TEXTS_PATH)
+
+
+# ==============================================================================
+# Watchdog für den Ordner "An-Handy"
+# ==============================================================================
+
+class OutboxWatcherHandler(FileSystemEventHandler):
+    def __init__(self) -> None:
+        self._timer: threading.Timer | None = None
+        self._lock = threading.Lock()
+
+    def _schedule_refresh(self, src_path: str) -> None:
+        try:
+            rel = Path(src_path).resolve().relative_to(config.outbox_dir.resolve())
+            if rel.parts and rel.parts[0].lower() == "gesendet":
+                return
+        except Exception:
+            pass
+
+        with self._lock:
+            if self._timer:
+                self._timer.cancel()
+            self._timer = threading.Timer(0.6, notify_outbox_changed)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def on_created(self, event: Any) -> None:
+        if not event.is_directory:
+            self._schedule_refresh(event.src_path)
+
+    def on_modified(self, event: Any) -> None:
+        if not event.is_directory:
+            self._schedule_refresh(event.src_path)
+
+    def on_deleted(self, event: Any) -> None:
+        if not event.is_directory:
+            self._schedule_refresh(event.src_path)
+
+    def on_moved(self, event: Any) -> None:
+        if not event.is_directory:
+            self._schedule_refresh(event.dest_path)
+
+
+# ==============================================================================
+# FastAPI-Server & Authentifizierung
+# ==============================================================================
+
+def verify_token_value(candidate: str | None) -> bool:
+    expected = str(config.get("token", ""))
+    if not candidate or not expected:
+        return False
+    return secrets.compare_digest(candidate, expected)
+
+
+def require_auth(
+    request: Request, token: str | None = Query(default=None)
+) -> None:
+    header_token = request.headers.get("X-Auth-Token")
+    if not verify_token_value(header_token or token):
+        raise HTTPException(status_code=401, detail="Ungültiger Sicherheitstoken")
+
+
+class TextUploadPayload(BaseModel):
+    text: str
+
+
+class SessionEndPayload(BaseModel):
+    session: str = ""
+    count: int = 0
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    ws_manager.set_loop(asyncio.get_running_loop())
+    logger.info("HTTP/WebSocket-Server gestartet auf Port %s", config.get("port"))
+    yield
+    logger.info("HTTP/WebSocket-Server wird beendet.")
+
+
+app = FastAPI(title="WLAN-Foto-Brücke", version="1.0", lifespan=lifespan)
+
+
+@app.get("/ping")
+async def ping(_: None = Depends(require_auth)) -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "device": socket.gethostname(),
+        "version": "1.0",
+        "outbox_count": outbox_manager.count(),
+    }
+
+
+@app.post("/upload")
+async def upload_file(
+    file: UploadFile = File(...),
+    session: str = Form(default=""),
+    prefix: str = Form(default=""),
+    strip_exif: bool | None = Form(default=None),
+    resize: bool | None = Form(default=None),
+    _: None = Depends(require_auth),
+) -> dict[str, Any]:
+    target_dir = config.inbox_dir
+    clean_session = sanitize_name(session, fallback="") if session.strip() else ""
+    if clean_session:
+        target_dir = target_dir / clean_session
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    orig_name = file.filename or f"upload_{datetime.now().strftime('%H%M%S')}.bin"
+    ext = Path(orig_name).suffix.lower()
+
+    effective_prefix = prefix.strip() or clean_session
+    final_path = unique_target_path(
+        target_dir,
+        orig_name,
+        prefix=effective_prefix,
+        force_numbering=bool(effective_prefix),
+    )
+
+    raw_tmp = target_dir / f".{uuid.uuid4().hex}.raw.tmp"
+    proc_tmp = target_dir / f".{uuid.uuid4().hex}.proc.tmp"
+
+    try:
+        with raw_tmp.open("wb") as out_f:
+            while chunk := await file.read(1024 * 1024):
+                out_f.write(chunk)
+
+        use_strip = (
+            config.get("strip_exif", True) if strip_exif is None else strip_exif
+        )
+        use_resize = (
+            config.get("resize_images", False) if resize is None else resize
+        )
+
+        if ext in IMAGE_EXTENSIONS and (use_strip or use_resize):
+            try:
+                process_image_file(
+                    src_tmp=raw_tmp,
+                    dst_tmp=proc_tmp,
+                    ext=ext,
+                    strip_exif=use_strip,
+                    resize=use_resize,
+                    max_px=int(config.get("max_image_px", 2000)),
+                    jpeg_quality=int(config.get("jpeg_quality", 88)),
+                )
+                raw_tmp.unlink(missing_ok=True)
+                os.replace(proc_tmp, final_path)
+            except Exception as img_exc:
+                logger.warning(
+                    "Bildverarbeitung übersprungen für %s: %s", orig_name, img_exc
+                )
+                proc_tmp.unlink(missing_ok=True)
+                os.replace(raw_tmp, final_path)
+        else:
+            os.replace(raw_tmp, final_path)
+
+        size = final_path.stat().st_size
+        digest = sha256_file(final_path)
+        logger.info("Empfangen: %s (%d Bytes)", final_path, size)
+        return {
+            "status": "ok",
+            "filename": final_path.name,
+            "session": clean_session,
+            "size": size,
+            "sha256": digest,
+        }
+    except Exception as exc:
+        raw_tmp.unlink(missing_ok=True)
+        proc_tmp.unlink(missing_ok=True)
+        logger.error("Upload fehlgeschlagen: %s", exc)
+        raise HTTPException(status_code=500, detail="Speichern fehlgeschlagen")
+    finally:
+        await file.close()
+
+
+@app.post("/upload/text")
+async def upload_text(
+    payload: TextUploadPayload, _: None = Depends(require_auth)
+) -> dict[str, Any]:
+    text = payload.text.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Leerer Text")
+
+    copied = False
+    if config.get("incoming_text_to_clipboard", True):
+        try:
+            pyperclip.copy(text)
+            copied = True
+        except Exception as exc:
+            logger.error("Konnte Text nicht in Zwischenablage kopieren: %s", exc)
+
+    notes_path = config.inbox_dir / "Notizen.txt"
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with notes_path.open("a", encoding="utf-8") as f:
+        f.write(f"[{timestamp}] {text}\n")
+
+    preview = text if len(text) <= 80 else text[:77] + "..."
+    tray_notify("Text vom Handy empfangen", preview)
+    return {"status": "ok", "copied_to_clipboard": copied}
+
+
+@app.post("/session/end")
+async def session_end(
+    payload: SessionEndPayload, _: None = Depends(require_auth)
+) -> dict[str, Any]:
+    clean_session = sanitize_name(payload.session, fallback="") if payload.session else ""
+    folder = config.inbox_dir / clean_session if clean_session else config.inbox_dir
+    msg = (
+        f"Serie '{clean_session}' abgeschlossen ({payload.count} Dateien)."
+        if clean_session
+        else f"Übertragung abgeschlossen ({payload.count} Dateien)."
+    )
+    tray_notify("WLAN-Brücke", msg)
+    if config.get("open_folder_on_session_end", False) and folder.exists():
+        open_path_in_explorer(folder)
+    return {"status": "ok"}
+
+
+@app.get("/outbox")
+async def get_outbox(_: None = Depends(require_auth)) -> dict[str, Any]:
+    return {"items": outbox_manager.list_items()}
+
+
+@app.get("/outbox/{item_id}")
+async def download_outbox_item(
+    item_id: str, _: None = Depends(require_auth)
+):
+    text_item = outbox_manager.get_text_item(item_id)
+    if text_item:
+        return JSONResponse(text_item)
+
+    path = outbox_manager.get_file_path(item_id)
+    if not path:
+        raise HTTPException(status_code=404, detail="Eintrag nicht gefunden")
+
+    mime, _ = mimetypes.guess_type(path.name)
+    return FileResponse(
+        path=path,
+        media_type=mime or "application/octet-stream",
+        filename=path.name,
+    )
+
+
+@app.post("/outbox/{item_id}/ack")
+async def ack_outbox_item(
+    item_id: str, _: None = Depends(require_auth)
+) -> dict[str, Any]:
+    ok = outbox_manager.ack_item(item_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Eintrag nicht gefunden")
+    return {"status": "ok"}
+
+
+@app.websocket("/events")
+async def websocket_events(ws: WebSocket, token: str | None = Query(default=None)):
+    if not verify_token_value(token):
+        await ws.close(code=4401)
+        return
+    await ws_manager.connect(ws)
+    try:
+        await ws.send_text(
+            json.dumps(
+                {"event": "connected", "outbox_count": outbox_manager.count()}
+            )
+        )
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        ws_manager.disconnect(ws)
+    except Exception:
+        ws_manager.disconnect(ws)
+
+
+# ==============================================================================
+# Integrierte mobile Test- & Fallback-Weboberfläche (100 % offline)
+# ==============================================================================
+
+MOBILE_HTML = r"""<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WLAN-Brücke</title>
+<style>
+  :root { --bg:#121417; --card:#1c2026; --fg:#e8edf2; --muted:#9aa5b1; --acc:#3b82f6; --ok:#22c55e; --err:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--fg); padding:16px; max-width:640px; margin-inline:auto; }
+  header { display:flex; align-items:center; justify-content:space-between; margin-bottom:16px; }
+  h1 { font-size:1.25rem; margin:0; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--err); display:inline-block; margin-right:6px; }
+  .dot.ok { background:var(--ok); }
+  .card { background:var(--card); border-radius:12px; padding:16px; margin-bottom:14px; }
+  h2 { font-size:1rem; margin:0 0 12px 0; color:#fff; }
+  input[type=text], textarea { width:100%; padding:10px 12px; border-radius:8px; border:1px solid #303742; background:#121417; color:var(--fg); font-size:1rem; margin-bottom:10px; }
+  input[type=file] { width:100%; margin-bottom:12px; color:var(--muted); }
+  button, .btn { display:inline-block; background:var(--acc); color:#fff; border:none; border-radius:8px; padding:10px 14px; font-size:0.95rem; font-weight:600; cursor:pointer; text-decoration:none; }
+  button.sec { background:#2d3542; }
+  button.ok { background:#15803d; }
+  button:disabled { opacity:0.5; }
+  .status { font-size:0.9rem; color:var(--muted); margin-top:8px; min-height:1.2em; }
+  .item { border-top:1px solid #2b323d; padding:12px 0; display:flex; flex-direction:column; gap:8px; }
+  .item:first-child { border-top:none; padding-top:0; }
+  .meta { font-size:0.82rem; color:var(--muted); }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; }
+  .preview { max-width:100%; max-height:220px; border-radius:8px; object-fit:contain; background:#0b0d0f; }
+  .clip { white-space:pre-wrap; word-break:break-word; background:#121417; padding:10px; border-radius:8px; font-size:0.92rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>WLAN-Brücke</h1>
+  <div><span id="dot" class="dot"></span><span id="connText">Verbinde…</span></div>
+</header>
+
+<section class="card">
+  <h2>Handy &rarr; PC (Fotos &amp; Dateien)</h2>
+  <input id="session" type="text" placeholder="Optional: Serien- oder Ordnername (z. B. Buch-04)">
+  <input id="files" type="file" multiple>
+  <button id="uploadBtn" onclick="uploadFiles()">An PC senden</button>
+  <div id="uploadStatus" class="status"></div>
+</section>
+
+<section class="card">
+  <h2>Handy &rarr; PC (Text / Link in Zwischenablage)</h2>
+  <textarea id="clipText" rows="2" placeholder="Text oder Link eingeben…"></textarea>
+  <button onclick="sendText()">Text an PC senden</button>
+  <div id="textStatus" class="status"></div>
+</section>
+
+<section class="card">
+  <h2>PC &rarr; Handy (Postausgang)</h2>
+  <div id="outbox">Lade…</div>
+</section>
+
+<script>
+const params = new URLSearchParams(location.search);
+let TOKEN = params.get("token") || localStorage.getItem("wlan_bruecke_token") || "";
+if (params.get("token")) {
+  localStorage.setItem("wlan_bruecke_token", TOKEN);
+}
+const authHeaders = () => ({ "X-Auth-Token": TOKEN });
+
+function fmtBytes(b) {
+  if (b < 1024) return b + " B";
+  if (b < 1048576) return (b/1024).toFixed(1) + " KB";
+  return (b/1048576).toFixed(1) + " MB";
+}
+
+async function checkPing() {
+  try {
+    const r = await fetch("/ping", { headers: authHeaders() });
+    if (!r.ok) throw new Error("Token ungültig");
+    const d = await r.json();
+    document.getElementById("dot").classList.add("ok");
+    document.getElementById("connText").textContent = d.device;
+  } catch (e) {
+    document.getElementById("dot").classList.remove("ok");
+    document.getElementById("connText").textContent = "Nicht autorisiert / Offline";
+  }
+}
+
+async function uploadFiles() {
+  const input = document.getElementById("files");
+  const session = document.getElementById("session").value.trim();
+  const status = document.getElementById("uploadStatus");
+  const btn = document.getElementById("uploadBtn");
+  if (!input.files.length) { status.textContent = "Bitte zuerst Dateien auswählen."; return; }
+
+  btn.disabled = true;
+  let ok = 0;
+  for (let i = 0; i < input.files.length; i++) {
+    status.textContent = `Sende ${i + 1} / ${input.files.length}: ${input.files[i].name}…`;
+    const fd = new FormData();
+    fd.append("file", input.files[i]);
+    if (session) fd.append("session", session);
+    const r = await fetch("/upload", { method: "POST", headers: authHeaders(), body: fd });
+    if (r.ok) ok++;
+  }
+  if (ok > 0) {
+    await fetch("/session/end", {
+      method: "POST",
+      headers: { ...authHeaders(), "Content-Type": "application/json" },
+      body: JSON.stringify({ session, count: ok })
+    });
+  }
+  status.textContent = `${ok} von ${input.files.length} Datei(en) übertragen.`;
+  input.value = "";
+  btn.disabled = false;
+}
+
+async function sendText() {
+  const box = document.getElementById("clipText");
+  const status = document.getElementById("textStatus");
+  const text = box.value.trim();
+  if (!text) return;
+  const r = await fetch("/upload/text", {
+    method: "POST",
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
+    body: JSON.stringify({ text })
+  });
+  status.textContent = r.ok ? "In PC-Zwischenablage übertragen." : "Fehler beim Senden.";
+  if (r.ok) box.value = "";
+}
+
+async function loadOutbox() {
+  const container = document.getElementById("outbox");
+  try {
+    const r = await fetch("/outbox", { headers: authHeaders() });
+    if (!r.ok) { container.textContent = "Token fehlt oder ungültig."; return; }
+    const data = await r.json();
+    if (!data.items.length) {
+      container.innerHTML = '<div class="meta">Keine wartenden Dateien im Ordner An-Handy.</div>';
+      return;
+    }
+    container.innerHTML = "";
+    for (const item of data.items) {
+      const div = document.createElement("div");
+      div.className = "item";
+      const dlUrl = `/outbox/${encodeURIComponent(item.id)}?token=${encodeURIComponent(TOKEN)}`;
+      if (item.kind === "text") {
+        div.innerHTML = `
+          <div class="clip"></div>
+          <div class="meta">${item.created_at}</div>
+          <div class="actions">
+            <button onclick="copyText(${JSON.stringify(item.text)})">Kopieren</button>
+            <button class="ok" onclick="ackItem('${item.id}')">Erledigt</button>
+          </div>`;
+        div.querySelector(".clip").textContent = item.text;
+      } else {
+        const imgTag = item.kind === "image" ? `<img class="preview" src="${dlUrl}" alt="">` : "";
+        div.innerHTML = `
+          <div><strong></strong></div>
+          <div class="meta">${fmtBytes(item.size)} &middot; ${item.created_at}</div>
+          ${imgTag}
+          <div class="actions">
+            <a class="btn" href="${dlUrl}" download>Herunterladen</a>
+            <button class="ok" onclick="ackItem('${item.id}')">Erledigt</button>
+          </div>`;
+        div.querySelector("strong").textContent = item.name;
+      }
+      container.appendChild(div);
+    }
+  } catch (e) {
+    container.textContent = "Verbindungsfehler.";
+  }
+}
+
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); alert("Kopiert."); }
+  catch { prompt("Manuell kopieren:", t); }
+}
+
+async function ackItem(id) {
+  await fetch(`/outbox/${encodeURIComponent(id)}/ack`, { method: "POST", headers: authHeaders() });
+  loadOutbox();
+}
+
+function connectWS() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(`${proto}//${location.host}/events?token=${encodeURIComponent(TOKEN)}`);
+  ws.onmessage = () => loadOutbox();
+  ws.onclose = () => setTimeout(connectWS, 3000);
+}
+
+checkPing();
+loadOutbox();
+connectWS();
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+async def mobile_index() -> HTMLResponse:
+    return HTMLResponse(MOBILE_HTML)
+
+
+# ==============================================================================
+# Zwischenablage -> Handy (Bilder, kopierte Explorer-Dateien & Text)
+# ==============================================================================
+
+def send_clipboard_to_phone() -> None:
+    outbox_dir = config.outbox_dir
+    outbox_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        clip_obj = ImageGrab.grabclipboard()
+    except Exception as exc:
+        logger.warning("ImageGrab.grabclipboard fehlgeschlagen: %s", exc)
+        clip_obj = None
+
+    if isinstance(clip_obj, Image.Image):
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        target = unique_target_path(outbox_dir, f"Screenshot_{stamp}.png")
+        tmp = target.with_suffix(".png.tmp")
+        clip_obj.save(tmp, format="PNG", optimize=True)
+        os.replace(tmp, target)
+        notify_outbox_changed()
+        tray_notify("An Handy gesendet", f"Screenshot bereit: {target.name}")
+        return
+
+    if isinstance(clip_obj, list):
+        copied = 0
+        for raw_path in clip_obj:
+            src = Path(raw_path)
+            if src.is_file():
+                dst = unique_target_path(outbox_dir, src.name)
+                shutil.copy2(src, dst)
+                copied += 1
+        if copied > 0:
+            notify_outbox_changed()
+            tray_notify("An Handy gesendet", f"{copied} Datei(en) in den Postausgang gelegt.")
+            return
+
+    try:
+        text = pyperclip.paste()
+    except Exception as exc:
+        logger.error("Zwischenablage konnte nicht gelesen werden: %s", exc)
+        text = ""
+
+    if text and text.strip():
+        outbox_manager.add_text(text.strip())
+        preview = text.strip()
+        if len(preview) > 70:
+            preview = preview[:67] + "..."
+        tray_notify("Text im Postausgang", preview)
+    else:
+        tray_notify("Zwischenablage leer", "Kein Text, Bild oder Dateikopie gefunden.")
+
+
+# ==============================================================================
+# QR-Code-Fenster (Tkinter im eigenen Thread)
+# ==============================================================================
+
+_qr_lock = threading.Lock()
+
+
+def show_qr_window() -> None:
+    if not _qr_lock.acquire(blocking=False):
+        return
+
+    def _run_tk() -> None:
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+            from PIL import ImageTk
+
+            root = tk.Tk()
+            root.title("WLAN-Brücke – Handy koppeln")
+            root.resizable(False, False)
+            root.attributes("-topmost", True)
+
+            candidates = get_local_ipv4_candidates()
+            preferred = get_preferred_ip()
+            if preferred not in candidates:
+                candidates.insert(0, preferred)
+
+            port = int(config.get("port", 8765))
+            token = str(config.get("token", ""))
+
+            frame = ttk.Frame(root, padding=16)
+            frame.pack(fill="both", expand=True)
+
+            ttk.Label(
+                frame,
+                text="Mit Handykamera oder WLAN-Brücke-App scannen:",
+                font=("Segoe UI", 10, "bold"),
+            ).pack(pady=(0, 8))
+
+            ip_row = ttk.Frame(frame)
+            ip_row.pack(fill="x", pady=(0, 10))
+            ttk.Label(ip_row, text="PC-IP:").pack(side="left", padx=(0, 6))
+            ip_var = tk.StringVar(value=preferred)
+            ip_combo = ttk.Combobox(
+                ip_row, textvariable=ip_var, values=candidates, width=18, state="readonly"
+            )
+            ip_combo.pack(side="left", padx=(0, 6))
+
+            qr_label = ttk.Label(frame)
+            qr_label.pack(pady=4)
+
+            url_var = tk.StringVar()
+            url_entry = ttk.Entry(frame, textvariable=url_var, width=48, state="readonly")
+            url_entry.pack(pady=(8, 10))
+
+            status_var = tk.StringVar(value="")
+
+            def render_qr(*_: Any) -> None:
+                selected_ip = ip_var.get().strip()
+                pair_url = f"http://{selected_ip}:{port}/?token={quote(token)}"
+                url_var.set(pair_url)
+                qr = qrcode.QRCode(box_size=7, border=2)
+                qr.add_data(pair_url)
+                qr.make(fit=True)
+                img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+                photo = ImageTk.PhotoImage(img)
+                qr_label.configure(image=photo)
+                qr_label.image = photo
+
+            def save_default_ip() -> None:
+                config.set("override_ip", ip_var.get().strip())
+                status_var.set("Standard-IP gespeichert.")
+                update_tray_state()
+
+            def copy_url() -> None:
+                pyperclip.copy(url_var.get())
+                status_var.set("Link in Zwischenablage kopiert.")
+
+            ip_combo.bind("<<ComboboxSelected>>", render_qr)
+            render_qr()
+
+            btn_row = ttk.Frame(frame)
+            btn_row.pack(fill="x", pady=(4, 0))
+            ttk.Button(btn_row, text="IP speichern", command=save_default_ip).pack(
+                side="left", padx=(0, 6)
+            )
+            ttk.Button(btn_row, text="Link kopieren", command=copy_url).pack(
+                side="left", padx=(0, 6)
+            )
+            ttk.Button(btn_row, text="Schließen", command=root.destroy).pack(side="right")
+
+            ttk.Label(frame, textvariable=status_var, foreground="#15803d").pack(
+                pady=(6, 0)
+            )
+
+            root.mainloop()
+        except Exception as exc:
+            logger.error("Fehler im QR-Fenster: %s", exc)
+        finally:
+            _qr_lock.release()
+
+    threading.Thread(target=_run_tk, daemon=True).start()
+
+
+# ==============================================================================
+# System-Tray-Icon & Lebenszyklus
+# ==============================================================================
+
+tray_icon: pystray.Icon | None = None
+uvicorn_server: uvicorn.Server | None = None
+observer: Observer | None = None
+
+
+def create_tray_image(outbox_count: int = 0) -> Image.Image:
+    size = 64
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    draw.rounded_rectangle((4, 4, 60, 60), radius=14, fill=(37, 99, 235, 255))
+
+    draw.rectangle((14, 21, 38, 27), fill=(255, 255, 255, 255))
+    draw.polygon([(38, 14), (50, 24), (38, 34)], fill=(255, 255, 255, 255))
+    draw.rectangle((26, 37, 50, 43), fill=(255, 255, 255, 255))
+    draw.polygon([(26, 30), (14, 40), (26, 50)], fill=(255, 255, 255, 255))
+
+    if outbox_count > 0:
+        draw.ellipse((42, 4, 62, 24), fill=(249, 115, 22, 255), outline=(255, 255, 255, 255), width=2)
+
+    return img
+
+
+def tray_notify(title: str, message: str) -> None:
+    if tray_icon:
+        try:
+            tray_icon.notify(message, title)
+        except Exception:
+            pass
+
+
+def update_tray_state() -> None:
+    if not tray_icon:
+        return
+    count = outbox_manager.count()
+    ip = get_preferred_ip()
+    port = config.get("port", 8765)
+    tray_icon.icon = create_tray_image(count)
+    tray_icon.title = f"WLAN-Brücke ({ip}:{port}) – Outbox: {count}"
+    try:
+        tray_icon.update_menu()
+    except Exception:
+        pass
+
+
+def notify_outbox_changed() -> None:
+    count = outbox_manager.count()
+    ws_manager.broadcast_threadsafe({"event": "outbox_updated", "outbox_count": count})
+    update_tray_state()
+
+
+def start_server_thread() -> None:
+    global uvicorn_server
+    uv_config = uvicorn.Config(
+        app,
+        host=str(config.get("host", "0.0.0.0")),
+        port=int(config.get("port", 8765)),
+        log_config=None,
+        access_log=False,
+    )
+    uvicorn_server = uvicorn.Server(uv_config)
+    threading.Thread(target=uvicorn_server.run, daemon=True).start()
+
+
+def start_watcher() -> None:
+    global observer
+    observer = Observer()
+    observer.schedule(OutboxWatcherHandler(), str(config.outbox_dir), recursive=False)
+    observer.daemon = True
+    observer.start()
+
+
+def shutdown_app(icon: pystray.Icon, item: Any) -> None:
+    logger.info("Beende WLAN-Brücke…")
+    if observer:
+        observer.stop()
+    if uvicorn_server:
+        uvicorn_server.should_exit = True
+    icon.stop()
+
+
+def build_tray_menu() -> pystray.Menu:
+    return pystray.Menu(
+        pystray.MenuItem(
+            lambda _: f"Aktiv: {get_preferred_ip()}:{config.get('port')} (Outbox: {outbox_manager.count()})",
+            None,
+            enabled=False,
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("QR-Code zum Koppeln zeigen", lambda *_: show_qr_window(), default=True),
+        pystray.MenuItem("Zwischenablage ans Handy senden", lambda *_: send_clipboard_to_phone()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem('Ordner "Vom-Handy" öffnen', lambda *_: open_path_in_explorer(config.inbox_dir)),
+        pystray.MenuItem('Ordner "An-Handy" öffnen', lambda *_: open_path_in_explorer(config.outbox_dir)),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "EXIF & GPS entfernen",
+            lambda *_: (config.toggle("strip_exif"), update_tray_state()),
+            checked=lambda _: bool(config.get("strip_exif", True)),
+        ),
+        pystray.MenuItem(
+            lambda _: f"Fotos verkleinern (max. {config.get('max_image_px', 2000)} px)",
+            lambda *_: (config.toggle("resize_images"), update_tray_state()),
+            checked=lambda _: bool(config.get("resize_images", False)),
+        ),
+        pystray.MenuItem(
+            "Gesendete Outbox archivieren",
+            lambda *_: (config.toggle("archive_sent_outbox"), update_tray_state()),
+            checked=lambda _: bool(config.get("archive_sent_outbox", True)),
+        ),
+        pystray.MenuItem(
+            "Handy-Text in Zwischenablage",
+            lambda *_: (config.toggle("incoming_text_to_clipboard"), update_tray_state()),
+            checked=lambda _: bool(config.get("incoming_text_to_clipboard", True)),
+        ),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("config.json öffnen", lambda *_: open_path_in_explorer(CONFIG_PATH)),
+        pystray.MenuItem("Beenden", shutdown_app),
+    )
+
+
+def main() -> None:
+    config.ensure_directories()
+    start_server_thread()
+    start_watcher()
+
+    global tray_icon
+    initial_count = outbox_manager.count()
+    tray_icon = pystray.Icon(
+        name="wlan_bruecke",
+        icon=create_tray_image(initial_count),
+        title=f"WLAN-Brücke ({get_preferred_ip()}:{config.get('port')})",
+        menu=build_tray_menu(),
+    )
+    tray_icon.run()
+
+
+if __name__ == "__main__":
+    main()

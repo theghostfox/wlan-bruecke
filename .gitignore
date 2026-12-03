@@ -1,0 +1,25 @@
+# Gradle & Android
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.cxx/
+*.keystore
+*.jks
+
+# Python & Windows-Server
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+windows/config.json
+windows/outbox_texts.json
+windows/wlan_bruecke.log
+windows/wlan_bruecke.log.*
+
+# OS
+.DS_Store
+Thumbs.db
