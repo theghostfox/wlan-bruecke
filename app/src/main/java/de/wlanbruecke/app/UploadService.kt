@@ -71,12 +71,13 @@ class UploadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Auch der Abbruch zählt: stopSelf(id) wirkt nur mit der neuesten Id.
+        synchronized(queue) { lastStartId = startId }
         if (intent?.action == ACTION_CANCEL) {
             cancelAll()
             return START_NOT_STICKY
         }
 
-        synchronized(queue) { lastStartId = startId }
         ServiceCompat.startForeground(
             this,
             NOTIF_ID_PROGRESS,
