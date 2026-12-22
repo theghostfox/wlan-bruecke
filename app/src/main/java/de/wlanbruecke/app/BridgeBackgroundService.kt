@@ -36,11 +36,13 @@ class BridgeBackgroundService : Service() {
     private val client = BridgeClient()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    private val finder by lazy { PcFinder(this, config, client) }
     private val connection = EventConnection(
         client = client,
         scope = serviceScope,
         firstRetryMs = 15_000,
         maxRetryMs = 120_000,
+        relocate = { finder.relocate(it) },
         onConnected = {
             updateStatusNotification("Verbunden · warte auf PC-Dateien")
             checkOutboxAndNotify()
@@ -214,7 +216,7 @@ class BridgeBackgroundService : Service() {
         val pc = config.pairing ?: return
 
         serviceScope.launch {
-            client.fetchOutbox(pc.baseUrl, pc.token).onSuccess { items ->
+            client.fetchOutbox(pc).onSuccess { items ->
                 val newItems = synchronized(knownItemIds) {
                     val fresh = items.filter { it.id !in knownItemIds }
                     knownItemIds.clear()

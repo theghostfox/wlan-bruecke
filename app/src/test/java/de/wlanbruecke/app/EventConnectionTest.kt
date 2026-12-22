@@ -22,11 +22,15 @@ class EventConnectionTest {
     private val serverSockets = LinkedBlockingQueue<WebSocket>()
     private val events = LinkedBlockingQueue<String>()
 
+    @Volatile
+    private var newAddress: PairingData? = null
+
     private val connection = EventConnection(
         client = BridgeClient(),
         scope = scope,
         firstRetryMs = 100,
         maxRetryMs = 400,
+        relocate = { newAddress },
         onConnected = { events += "connected" },
         onOutboxUpdated = { events += "outbox" },
         onDisconnected = { events += "disconnected" }
@@ -80,6 +84,15 @@ class EventConnectionTest {
 
         assertNull("Alte Verbindung darf nichts auslösen", events.poll(1, TimeUnit.SECONDS))
         assertEquals(2, server.requestCount)
+    }
+
+    @Test
+    fun `pc is found again at a new address`() {
+        acceptSocket()
+        newAddress = pc()
+        connection.start(PairingData("http://127.0.0.1:1", "t"))
+        assertEquals("disconnected", nextEvent())
+        assertEquals("connected", nextEvent())
     }
 
     @Test

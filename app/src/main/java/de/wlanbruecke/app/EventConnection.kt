@@ -15,12 +15,16 @@ import org.json.JSONObject
  *
  * Meldungen eines bereits ersetzten Sockets werden ignoriert. Sonst würde das
  * verspätete "geschlossen" der alten Verbindung die neue verwerfen.
+ *
+ * Vor jedem neuen Versuch sucht relocate den PC unter einer neuen Adresse; null heißt,
+ * es bleibt bei der alten.
  */
 class EventConnection(
     private val client: BridgeClient,
     private val scope: CoroutineScope,
     private val firstRetryMs: Long,
     private val maxRetryMs: Long,
+    private val relocate: suspend (PairingData) -> PairingData? = { null },
     private val onConnected: () -> Unit,
     private val onOutboxUpdated: () -> Unit,
     private val onDisconnected: () -> Unit
@@ -50,7 +54,7 @@ class EventConnection(
     }
 
     private fun connect(target: PairingData) {
-        socket = client.openEventSocket(target.baseUrl, target.token, Listener())
+        socket = client.openEventSocket(target, Listener())
     }
 
     @Synchronized
@@ -59,9 +63,13 @@ class EventConnection(
         val waitMs = nextRetryMs
         nextRetryMs = (nextRetryMs * 2).coerceAtMost(maxRetryMs)
         retryJob = scope.launch {
-            delay(waitMs)
+            val moved = relocate(target)
+            if (moved == null) delay(waitMs)
             synchronized(this@EventConnection) {
-                if (pc === target && socket == null) connect(target)
+                if (pc !== target || socket != null) return@launch
+                val next = moved ?: target
+                pc = next
+                connect(next)
             }
         }
     }

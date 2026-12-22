@@ -5,7 +5,7 @@ plugins {
 }
 
 val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
-val appVersionName = (findProperty("versionName") as String?) ?: "1.0.0"
+val appVersionName = (findProperty("versionName") as String?) ?: "2.0.0"
 
 android {
     namespace = "de.wlanbruecke.app"
@@ -17,6 +17,7 @@ android {
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     val keystorePath = System.getenv("KEYSTORE_FILE")
@@ -78,5 +79,8 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("com.squareup.okhttp3:okhttp-tls:4.12.0")
     testImplementation("org.json:json:20240303")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
 }

@@ -235,6 +235,15 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
         }
     }
 
+    val askNotificationsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+    LaunchedEffect(state.isPaired) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && viewModel.shouldAskForNotifications()) {
+            askNotificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     fun onToggleBackgroundService(enable: Boolean) {
         if (!enable) {
             viewModel.setBackgroundService(false)
@@ -326,8 +335,10 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
                             Icon(Icons.Rounded.Refresh, contentDescription = "Aktualisieren")
                         }
                     }
-                    IconButton(onClick = { showSettingsDialog = true }) {
-                        Icon(Icons.Rounded.Settings, contentDescription = "Einstellungen")
+                    if (state.isPaired) {
+                        IconButton(onClick = { showSettingsDialog = true }) {
+                            Icon(Icons.Rounded.Settings, contentDescription = "Einstellungen")
+                        }
                     }
                 }
             )
@@ -341,7 +352,7 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
                 .imePadding()
         ) {
             state.uploadProgress?.let { prog ->
-                UploadProgressCard(prog)
+                UploadProgressCard(prog, onCancel = { viewModel.cancelUpload() })
             }
 
             state.errorMessage?.let { msg ->
@@ -363,8 +374,7 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
             if (!state.isPaired) {
                 PairingOnboarding(
                     onScanQr = { launchQrScanner() },
-                    onManualPair = { raw -> viewModel.applyPairingUrl(raw) },
-                    onOpenSettings = { showSettingsDialog = true }
+                    onManualPair = { raw -> viewModel.applyPairingUrl(raw) }
                 )
             } else {
                 TabRow(selectedTabIndex = selectedTab) {
@@ -432,11 +442,9 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
     if (showSettingsDialog) {
         SettingsDialog(
             currentUrl = state.baseUrl,
-            currentToken = state.token,
-            isPaired = state.isPaired,
             onDismiss = { showSettingsDialog = false },
-            onSave = { url, token ->
-                viewModel.applyManualConfig(url, token)
+            onSave = { url ->
+                viewModel.changeAddress(url)
                 showSettingsDialog = false
             },
             onUnpair = {
@@ -448,7 +456,7 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
 }
 
 @Composable
-private fun UploadProgressCard(progress: UploadProgress) {
+private fun UploadProgressCard(progress: UploadProgress, onCancel: () -> Unit) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -463,10 +471,27 @@ private fun UploadProgressCard(progress: UploadProgress) {
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(Modifier.height(8.dp))
-            LinearProgressIndicator(
-                progress = { progress.current.toFloat() / progress.total.coerceAtLeast(1) },
-                modifier = Modifier.fillMaxWidth()
-            )
+            val percent = progress.percent
+            if (percent == null || progress.waitingForPc) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(
+                    progress = { percent / 100f },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = when {
+                        progress.waitingForPc -> "Warte auf PC…"
+                        percent != null -> "$percent %"
+                        else -> "Größe unbekannt"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onCancel) { Text("Abbrechen") }
+            }
         }
     }
 }
@@ -499,8 +524,7 @@ private fun StatusBanner(text: String, isError: Boolean, onDismiss: () -> Unit) 
 @Composable
 private fun PairingOnboarding(
     onScanQr: () -> Unit,
-    onManualPair: (String) -> Boolean,
-    onOpenSettings: () -> Unit
+    onManualPair: (String) -> Boolean
 ) {
     var pairingLink by remember { mutableStateOf("") }
 
@@ -545,21 +569,16 @@ private fun PairingOnboarding(
                 OutlinedTextField(
                     value = pairingLink,
                     onValueChange = { pairingLink = it },
-                    label = { Text("http://192.168.x.x:8765/?token=...") },
+                    label = { Text("https://192.168.x.x:8765/?token=…&fp=…") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(
-                        onClick = {
-                            if (onManualPair(pairingLink)) pairingLink = ""
-                        }
-                    ) {
-                        Text("Verbinden")
+                FilledTonalButton(
+                    onClick = {
+                        if (onManualPair(pairingLink)) pairingLink = ""
                     }
-                    TextButton(onClick = onOpenSettings) {
-                        Text("IP & Token getrennt eingeben")
-                    }
+                ) {
+                    Text("Verbinden")
                 }
             }
         }
@@ -893,14 +912,11 @@ private fun OutboxItemCard(
 @Composable
 private fun SettingsDialog(
     currentUrl: String,
-    currentToken: String,
-    isPaired: Boolean,
     onDismiss: () -> Unit,
-    onSave: (String, String) -> Unit,
+    onSave: (String) -> Unit,
     onUnpair: () -> Unit
 ) {
     var url by remember { mutableStateOf(currentUrl) }
-    var token by remember { mutableStateOf(currentToken) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -911,24 +927,20 @@ private fun SettingsDialog(
                     value = url,
                     onValueChange = { url = it },
                     label = { Text("Server-Adresse") },
-                    placeholder = { Text("http://192.168.178.20:8765") },
+                    placeholder = { Text("192.168.178.20") },
                     singleLine = true
                 )
-                OutlinedTextField(
-                    value = token,
-                    onValueChange = { token = it },
-                    label = { Text("Sicherheitstoken") },
-                    singleLine = true
+                Text(
+                    "Eine neue IP-Adresse findet die App im WLAN normalerweise selbst.",
+                    style = MaterialTheme.typography.bodySmall
                 )
-                if (isPaired) {
-                    TextButton(onClick = onUnpair) {
-                        Text("Kopplung trennen", color = MaterialTheme.colorScheme.error)
-                    }
+                TextButton(onClick = onUnpair) {
+                    Text("Kopplung trennen", color = MaterialTheme.colorScheme.error)
                 }
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(url, token) }) {
+            Button(onClick = { onSave(url) }) {
                 Text("Speichern")
             }
         },

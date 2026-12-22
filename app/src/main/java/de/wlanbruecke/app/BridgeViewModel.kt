@@ -8,18 +8,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-data class UploadProgress(
-    val current: Int,
-    val total: Int,
-    val currentFile: String
-)
-
 data class BridgeUiState(
     val baseUrl: String = "",
-    val token: String = "",
     val isPaired: Boolean = false,
     val isOnline: Boolean = false,
     val wsConnected: Boolean = false,
@@ -38,11 +32,11 @@ data class BridgeUiState(
 class BridgeViewModel(application: Application) : AndroidViewModel(application) {
     private val config = BridgeConfig(application)
     private val client = BridgeClient()
+    private val finder = PcFinder(application, config, client)
 
     private val _uiState = MutableStateFlow(
         BridgeUiState(
             baseUrl = config.baseUrl,
-            token = config.token,
             isPaired = config.isPaired,
             sessionName = config.lastSession,
             autoAck = config.autoAck,
@@ -56,8 +50,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         scope = viewModelScope,
         firstRetryMs = 4_000,
         maxRetryMs = 30_000,
+        relocate = { finder.relocate(it) },
         onConnected = {
-            _uiState.update { it.copy(wsConnected = true) }
+            _uiState.update { it.copy(wsConnected = true, baseUrl = config.baseUrl) }
             refreshAll()
         },
         onOutboxUpdated = {
@@ -70,6 +65,17 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     private var inForeground: Boolean = false
 
     init {
+        viewModelScope.launch {
+            UploadService.progress.collect { progress ->
+                _uiState.update { it.copy(uploadProgress = progress) }
+            }
+        }
+        viewModelScope.launch {
+            UploadService.summary.filterNotNull().collect { summary ->
+                showUploadSummary(summary)
+                UploadService.consumeSummary()
+            }
+        }
         viewModelScope.launch {
             BridgeBackgroundService.isRunning.collect { running ->
                 if (!running && !config.backgroundServiceEnabled) {
@@ -145,7 +151,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val parsed = BridgeConfig.parsePairingUrl(rawUrl)
         if (parsed == null) {
             _uiState.update {
-                it.copy(errorMessage = "Ungültiger QR-Code. Erwartet wird http://<IP>:8765/?token=...")
+                it.copy(errorMessage = "Ungültiger Code. Bitte den aktuellen QR-Code aus dem Programm am PC verwenden.")
             }
             return false
         }
@@ -153,7 +159,6 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 baseUrl = config.baseUrl,
-                token = config.token,
                 isPaired = true,
                 statusMessage = "Kopplung gespeichert – verbinde…",
                 errorMessage = null
@@ -165,28 +170,22 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         return true
     }
 
-    fun applyManualConfig(rawUrl: String, rawToken: String) {
-        val normalized = BridgeConfig.normalizeBaseUrl(rawUrl)
-        val trimmedToken = rawToken.trim()
-        if (normalized == null || trimmedToken.isEmpty()) {
-            _uiState.update {
-                it.copy(errorMessage = "Bitte gültige PC-Adresse (z. B. 192.168.178.20:8765) und Token angeben.")
-            }
-            return
+    /** Ändert nur die Adresse; Token und Zertifikat bleiben die des gekoppelten PCs. */
+    fun changeAddress(rawUrl: String): Boolean {
+        val pc = config.pairing ?: return false
+        val moved = BridgeConfig.withAddress(pc, rawUrl)
+        if (moved == null) {
+            _uiState.update { it.copy(errorMessage = "Bitte gültige PC-Adresse angeben, z. B. 192.168.178.20") }
+            return false
         }
-        config.savePairing(PairingData(normalized, trimmedToken))
+        config.savePairing(moved)
         _uiState.update {
-            it.copy(
-                baseUrl = config.baseUrl,
-                token = config.token,
-                isPaired = true,
-                statusMessage = "Verbindungsdaten gespeichert.",
-                errorMessage = null
-            )
+            it.copy(baseUrl = moved.baseUrl, statusMessage = "Adresse gespeichert.", errorMessage = null)
         }
         refreshAll()
         connectIfForeground()
         restartBackgroundService()
+        return true
     }
 
     fun unpair() {
@@ -203,10 +202,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun refreshAll() {
-        val state = _uiState.value
-        if (!state.isPaired) return
+        val pc = config.pairing ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val pingResult = client.ping(state.baseUrl, state.token)
+            val pingResult = client.ping(pc)
             pingResult.onSuccess { ping ->
                 _uiState.update {
                     it.copy(
@@ -229,9 +227,8 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun loadOutboxInternal() {
-        val state = _uiState.value
-        if (!state.isPaired) return
-        client.fetchOutbox(state.baseUrl, state.token).onSuccess { items ->
+        val pc = config.pairing ?: return
+        client.fetchOutbox(pc).onSuccess { items ->
             _uiState.update { it.copy(outboxItems = items, isOnline = true) }
         }
     }
@@ -260,61 +257,41 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        val session = state.sessionName.trim()
-        val appContext = getApplication<Application>()
+        UploadService.start(getApplication(), uris, state.sessionName.trim())
+    }
 
-        viewModelScope.launch(Dispatchers.IO) {
-            var successCount = 0
-            var lastError: String? = null
+    fun cancelUpload() = UploadService.cancel(getApplication())
 
-            uris.forEachIndexed { index, uri ->
-                val name = client.resolveDisplayName(appContext, uri)
-                _uiState.update {
-                    it.copy(
-                        uploadProgress = UploadProgress(index + 1, uris.size, name),
-                        errorMessage = null
-                    )
-                }
-                val res = client.uploadUri(
-                    context = appContext,
-                    baseUrl = state.baseUrl,
-                    token = state.token,
-                    uri = uri,
-                    session = session
-                )
-                res.onSuccess { successCount++ }
-                    .onFailure { lastError = it.message }
-            }
-
-            if (successCount > 0) {
-                client.endSession(state.baseUrl, state.token, session, successCount)
-            }
-
-            _uiState.update {
-                it.copy(
-                    uploadProgress = null,
-                    statusMessage = if (successCount > 0) {
-                        "$successCount von ${uris.size} Datei(en) an PC übertragen."
-                    } else null,
-                    errorMessage = if (successCount < uris.size) {
-                        "Fehler bei ${uris.size - successCount} Datei(en): ${lastError ?: "Unbekannt"}"
-                    } else null
-                )
-            }
+    private fun showUploadSummary(summary: UploadSummary) {
+        val failed = summary.total - summary.success
+        _uiState.update {
+            it.copy(
+                statusMessage = if (summary.success > 0) {
+                    "${summary.success} von ${summary.total} Datei(en) an PC übertragen."
+                } else null,
+                errorMessage = if (failed > 0) "Fehler bei $failed Datei(en): ${summary.error}" else null
+            )
         }
+    }
+
+    /** Einmalig nach dem Koppeln, damit Übertragungen auch außerhalb der App sichtbar sind. */
+    fun shouldAskForNotifications(): Boolean {
+        if (!config.isPaired || config.askedForNotifications) return false
+        config.askedForNotifications = true
+        return true
     }
 
     fun sendText(text: String) {
         val cleaned = text.trim()
         if (cleaned.isEmpty()) return
-        val state = _uiState.value
-        if (!state.isPaired) {
+        val pc = config.pairing
+        if (pc == null) {
             _uiState.update { it.copy(errorMessage = "Bitte zuerst mit dem PC koppeln.") }
             return
         }
 
         viewModelScope.launch(Dispatchers.IO) {
-            client.uploadText(state.baseUrl, state.token, cleaned)
+            client.uploadText(pc, cleaned)
                 .onSuccess {
                     _uiState.update {
                         it.copy(
@@ -337,8 +314,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun downloadItems(items: List<OutboxItem>) {
         val state = _uiState.value
+        val pc = config.pairing ?: return
         val pending = items.filter { it.id !in state.busyItemIds }
-        if (!state.isPaired || pending.isEmpty()) return
+        if (pending.isEmpty()) return
         val appContext = getApplication<Application>()
         val ids = pending.map { it.id }.toSet()
         _uiState.update { it.copy(busyItemIds = it.busyItemIds + ids) }
@@ -347,12 +325,12 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             val saved = mutableListOf<String>()
             var lastError: String? = null
             for (item in pending) {
-                client.downloadOutboxStream(state.baseUrl, state.token, item.id) { stream ->
+                client.downloadOutboxStream(pc, item.id) { stream ->
                     MediaSaver.saveStream(appContext, item, stream)
                 }.onSuccess { target ->
                     saved += target
                     if (_uiState.value.autoAck) {
-                        client.ackOutbox(state.baseUrl, state.token, item.id).onFailure {
+                        client.ackOutbox(pc, item.id).onFailure {
                             lastError = "Gespeichert, aber am PC nicht abgehakt: ${it.message}"
                         }
                     }
@@ -374,12 +352,12 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun ackItem(item: OutboxItem) {
-        val state = _uiState.value
-        if (!state.isPaired || item.id in state.busyItemIds) return
+        val pc = config.pairing ?: return
+        if (item.id in _uiState.value.busyItemIds) return
 
         viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(busyItemIds = it.busyItemIds + item.id) }
-            client.ackOutbox(state.baseUrl, state.token, item.id)
+            client.ackOutbox(pc, item.id)
                 .onSuccess {
                     loadOutboxInternal()
                     _uiState.update { it.copy(busyItemIds = it.busyItemIds - item.id) }
