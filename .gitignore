@@ -15,9 +15,11 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
-windows/config.json
+windows/config*.json
+windows/config*.bak
 windows/outbox_texts.json
 windows/wlan_bruecke.log
+.pytest_cache/
 windows/wlan_bruecke.log.*
 
 # OS
