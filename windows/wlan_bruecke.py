@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from datetime import datetime
 import hashlib
@@ -15,8 +17,9 @@ import re
 import secrets
 import shutil
 import socket
+import sys
 import threading
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 import uuid
 
@@ -42,11 +45,21 @@ import uvicorn
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
+from discovery import Announcer
+from media_metadata import HEIF_EXTENSIONS, VIDEO_EXTENSIONS, strip_heif, strip_video
+from tls_identity import TlsIdentity
+import windows_integration as winint
+
 # ==============================================================================
-# Pfade & Logging (immer relativ zum Skript-Ordner, damit Autostart sicher läuft)
+# Pfade & Logging (nie relativ zum aktuellen Ordner, damit Autostart sicher läuft)
 # ==============================================================================
 
-APP_DIR = Path(__file__).resolve().parent
+if getattr(sys, "frozen", False):
+    # Die .exe entpackt sich bei jedem Start in einen neuen temporären Ordner.
+    APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "WLAN-Bruecke"
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+else:
+    APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 OUTBOX_TEXTS_PATH = APP_DIR / "outbox_texts.json"
 LOG_PATH = APP_DIR / "wlan_bruecke.log"
@@ -77,6 +90,7 @@ IGNORED_SUFFIXES = {".tmp", ".part", ".crdownload", ".download"}
 DEFAULT_CONFIG: dict[str, Any] = {
     "host": "0.0.0.0",
     "port": 8765,
+    "https": True,
     "token": "",
     "override_ip": "",
     "base_dir": str(Path.home() / "WLAN-Bruecke"),
@@ -87,6 +101,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "archive_sent_outbox": True,
     "incoming_text_to_clipboard": True,
     "open_folder_on_session_end": False,
+    "hotkey": "ctrl+alt+h",
 }
 
 
@@ -96,6 +111,7 @@ class ConfigManager:
         self._lock = threading.Lock()
         self.data: dict[str, Any] = {}
         self.load_error = ""
+        self.is_first_start = not path.exists()
         self.load_or_create()
 
     def load_or_create(self) -> None:
@@ -224,6 +240,28 @@ def get_preferred_ip() -> str:
 
 
 WINDOWS_RESERVED_NAME = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\.|$)", re.IGNORECASE)
+
+
+_identity_lock = threading.Lock()
+_identity: TlsIdentity | None = None
+
+
+def get_tls_identity() -> TlsIdentity | None:
+    """Zertifikat des PCs, wird beim ersten Aufruf angelegt; None ohne HTTPS."""
+    global _identity
+    if not config.get("https", True):
+        return None
+    with _identity_lock:
+        if _identity is None:
+            _identity = TlsIdentity(APP_DIR)
+        return _identity
+
+
+def pairing_url(ip: str) -> str:
+    identity = get_tls_identity()
+    scheme = "https" if identity else "http"
+    url = f"{scheme}://{ip}:{config.get('port')}/?token={quote(config.get('token'))}"
+    return f"{url}&fp={identity.fingerprint}" if identity else url
 
 
 def sanitize_name(value: str, fallback: str = "datei") -> str:
@@ -371,6 +409,18 @@ class WebSocketManager:
                 dead.append(ws)
         for ws in dead:
             self._connections.discard(ws)
+
+    async def close_all(self) -> None:
+        for ws in list(self._connections):
+            try:
+                await ws.close(code=4401)
+            except Exception:
+                pass
+        self._connections.clear()
+
+    def close_all_threadsafe(self) -> None:
+        if self._loop and not self._loop.is_closed():
+            asyncio.run_coroutine_threadsafe(self.close_all(), self._loop)
 
     def broadcast_threadsafe(self, payload: dict[str, Any]) -> None:
         if self._loop and not self._loop.is_closed():
@@ -596,7 +646,7 @@ async def lifespan(app: FastAPI):
     logger.info("HTTP/WebSocket-Server wird beendet.")
 
 
-app = FastAPI(title="WLAN-Foto-Brücke", version="1.0", lifespan=lifespan)
+app = FastAPI(title="WLAN-Foto-Brücke", version="2.0", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -621,9 +671,77 @@ def ping() -> dict[str, Any]:
     return {
         "status": "ok",
         "device": socket.gethostname(),
-        "version": "1.0",
+        "version": "2.0",
         "outbox_count": outbox_manager.count(),
     }
+
+
+def prepare_upload(raw: Path, proc: Path, name: str, strip: bool, resize: bool) -> Path:
+    """Entfernt Metadaten und verkleinert nach Wunsch; liefert die fertige Datei."""
+    ext = Path(name).suffix.lower()
+    try:
+        if ext in FORMATS and (strip or resize):
+            process_image_file(
+                src=raw,
+                dst=proc,
+                ext=ext,
+                strip_exif=strip,
+                resize=resize,
+                max_px=int(config.get("max_image_px", 2000)),
+                jpeg_quality=int(config.get("jpeg_quality", 88)),
+            )
+            return proc
+        if strip and ext in HEIF_EXTENSIONS:
+            strip_heif(raw)
+        elif strip and ext in VIDEO_EXTENSIONS:
+            strip_video(raw)
+    except Exception as exc:
+        logger.warning("Verarbeitung übersprungen für %s: %s", name, exc)
+        if strip:
+            tray_notify(
+                "Metadaten nicht entfernt", f"{name[:80]} wurde unverändert gespeichert."
+            )
+    return raw
+
+
+class UploadLog:
+    """Merkt sich die letzten Uploads.
+
+    Bricht die Verbindung ab, nachdem die Datei schon ankam, sendet die App sie
+    erneut. Dieselbe upload_id liefert dann das alte Ergebnis statt eines Duplikats.
+    """
+
+    MAX_ENTRIES = 500
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._results: OrderedDict[str, Future] = OrderedDict()
+
+    def run_once(
+        self, upload_id: str, save: Callable[[], dict[str, Any]]
+    ) -> dict[str, Any]:
+        if not upload_id:
+            return save()
+        with self._lock:
+            known = self._results.get(upload_id)
+            if known is None:
+                future: Future = Future()
+                self._results[upload_id] = future
+                while len(self._results) > self.MAX_ENTRIES:
+                    self._results.popitem(last=False)
+        if known is not None:
+            return known.result(timeout=600)
+        try:
+            future.set_result(save())
+        except BaseException as exc:
+            with self._lock:
+                self._results.pop(upload_id, None)
+            future.set_exception(exc)
+            raise
+        return future.result()
+
+
+upload_log = UploadLog()
 
 
 @app.post("/upload")
@@ -633,48 +751,32 @@ def upload_file(
     prefix: str = Form(default=""),
     strip_exif: bool | None = Form(default=None),
     resize: bool | None = Form(default=None),
+    upload_id: str = Form(default=""),
+) -> dict[str, Any]:
+    use_strip = config.get("strip_exif", True) if strip_exif is None else strip_exif
+    use_resize = config.get("resize_images", False) if resize is None else resize
+    return upload_log.run_once(
+        upload_id, lambda: save_upload(file, session, prefix, use_strip, use_resize)
+    )
+
+
+def save_upload(
+    file: UploadFile, session: str, prefix: str, strip: bool, resize: bool
 ) -> dict[str, Any]:
     clean_session = sanitize_name(session, fallback="")
     target_dir = config.inbox_dir / clean_session
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    orig_name = file.filename or f"upload_{datetime.now():%H%M%S}.bin"
-    ext = Path(orig_name).suffix.lower()
-    use_strip = config.get("strip_exif", True) if strip_exif is None else strip_exif
-    use_resize = config.get("resize_images", False) if resize is None else resize
-
+    name = file.filename or f"upload_{datetime.now():%H%M%S}.bin"
     raw_tmp = target_dir / f".{uuid.uuid4().hex}.raw.tmp"
     proc_tmp = target_dir / f".{uuid.uuid4().hex}.proc.tmp"
     try:
         with raw_tmp.open("wb") as out_f:
             shutil.copyfileobj(file.file, out_f, 1024 * 1024)
-
-        ready = raw_tmp
-        if ext in FORMATS and (use_strip or use_resize):
-            try:
-                process_image_file(
-                    src=raw_tmp,
-                    dst=proc_tmp,
-                    ext=ext,
-                    strip_exif=use_strip,
-                    resize=use_resize,
-                    max_px=int(config.get("max_image_px", 2000)),
-                    jpeg_quality=int(config.get("jpeg_quality", 88)),
-                )
-                ready = proc_tmp
-            except Exception as img_exc:
-                logger.warning(
-                    "Bildverarbeitung übersprungen für %s: %s", orig_name, img_exc
-                )
-                if use_strip:
-                    tray_notify(
-                        "Metadaten nicht entfernt",
-                        f"{orig_name[:80]} wurde unverändert gespeichert.",
-                    )
-
+        ready = prepare_upload(raw_tmp, proc_tmp, name, strip, resize)
         size = ready.stat().st_size
         digest = sha256_file(ready)
-        final_path = move_into(ready, target_dir, orig_name, prefix.strip() or clean_session)
+        final_path = move_into(ready, target_dir, name, prefix.strip() or clean_session)
     except Exception as exc:
         logger.error("Upload fehlgeschlagen: %s", exc)
         raise HTTPException(status_code=500, detail="Speichern fehlgeschlagen") from exc
@@ -1078,16 +1180,18 @@ def show_qr_window() -> None:
             if preferred not in candidates:
                 candidates.insert(0, preferred)
 
-            port = int(config.get("port", 8765))
-            token = str(config.get("token", ""))
-
             frame = ttk.Frame(root, padding=16)
             frame.pack(fill="both", expand=True)
 
             ttk.Label(
                 frame,
-                text="Mit Handykamera oder WLAN-Brücke-App scannen:",
+                text="Mit der WLAN-Brücke-App scannen:",
                 font=("Segoe UI", 10, "bold"),
+            ).pack(pady=(0, 2))
+            ttk.Label(
+                frame,
+                text="Die normale Handykamera öffnet stattdessen die Weboberfläche.",
+                font=("Segoe UI", 8),
             ).pack(pady=(0, 8))
 
             ip_row = ttk.Frame(frame)
@@ -1109,10 +1213,11 @@ def show_qr_window() -> None:
             status_var = tk.StringVar(value="")
 
             def render_qr(*_: Any) -> None:
-                selected_ip = ip_var.get().strip()
-                pair_url = f"http://{selected_ip}:{port}/?token={quote(token)}"
+                pair_url = pairing_url(ip_var.get().strip())
+                if pair_url == url_var.get():
+                    return
                 url_var.set(pair_url)
-                qr = qrcode.QRCode(box_size=7, border=2)
+                qr = qrcode.QRCode(box_size=6, border=2)
                 qr.add_data(pair_url)
                 qr.make(fit=True)
                 img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
@@ -1134,7 +1239,12 @@ def show_qr_window() -> None:
                 status_var.set("Link in Zwischenablage kopiert.")
 
             ip_combo.bind("<<ComboboxSelected>>", render_qr)
-            render_qr()
+
+            def keep_current() -> None:
+                render_qr()  # zeigt ein neu erzeugtes Token sofort an
+                root.after(1000, keep_current)
+
+            keep_current()
 
             btn_row = ttk.Frame(frame)
             btn_row.pack(fill="x", pady=(4, 0))
@@ -1165,6 +1275,8 @@ def show_qr_window() -> None:
 
 tray_icon: pystray.Icon | None = None
 uvicorn_server: uvicorn.Server | None = None
+announcer: Announcer | None = None
+hotkey_active = False
 observer: Observer | None = None
 server_error = ""
 
@@ -1225,6 +1337,7 @@ def notify_outbox_changed() -> None:
 def start_server_thread() -> threading.Thread:
     global uvicorn_server
     port = int(config.get("port", 8765))
+    identity = get_tls_identity()
     server = uvicorn.Server(
         uvicorn.Config(
             app,
@@ -1232,6 +1345,8 @@ def start_server_thread() -> threading.Thread:
             port=port,
             log_config=None,
             access_log=False,
+            ssl_certfile=identity.cert_path if identity else None,
+            ssl_keyfile=identity.key_path if identity else None,
         )
     )
     uvicorn_server = server
@@ -1264,8 +1379,61 @@ def start_watcher() -> None:
     observer.start()
 
 
+def start_announcer() -> None:
+    """Ohne HTTPS bewusst nicht: Die App könnte den PC dann nicht sicher erkennen."""
+    global announcer
+    identity = get_tls_identity()
+    if identity is None:
+        return
+    announcer = Announcer(
+        fingerprint=identity.fingerprint,
+        host_label=identity.host_label,
+        port=int(config.get("port", 8765)),
+        current_ip=get_preferred_ip,
+        on_ip_changed=update_tray_state,
+    )
+    announcer.start()
+
+
+def start_clipboard_hotkey() -> None:
+    global hotkey_active
+    combo = str(config.get("hotkey", "")).strip()
+    if not combo or not winint.IS_WINDOWS:
+        return
+    try:
+        winint.start_hotkey(combo, send_clipboard_to_phone)
+        hotkey_active = True
+    except (ValueError, OSError) as exc:
+        logger.warning("%s", exc)
+        tray_notify("Tastenkürzel nicht aktiv", str(exc))
+
+
+def renew_token() -> None:
+    if not winint.ask_yes_no(
+        "WLAN-Brücke",
+        "Neues Token erzeugen? Alle gekoppelten Handys werden getrennt und müssen "
+        "den QR-Code neu scannen.",
+    ):
+        return
+    config.set("token", secrets.token_urlsafe(24))
+    ws_manager.close_all_threadsafe()
+    logger.info("Neues Token erzeugt")
+    show_qr_window()
+
+
+def toggle_autostart() -> None:
+    try:
+        winint.set_autostart(not winint.is_autostart_enabled(), Path(__file__).resolve())
+    except OSError as exc:
+        logger.error("Autostart konnte nicht geändert werden: %s", exc)
+        tray_notify("Autostart nicht geändert", str(exc)[:200])
+    update_tray_state()
+
+
 def shutdown_app(icon: pystray.Icon, item: Any) -> None:
     logger.info("Beende WLAN-Brücke…")
+    if announcer:
+        announcer.stop()
     if observer:
         observer.stop()
     if uvicorn_server:
@@ -1282,13 +1450,17 @@ def build_tray_menu() -> pystray.Menu:
         ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("QR-Code zum Koppeln zeigen", lambda *_: show_qr_window(), default=True),
-        pystray.MenuItem("Zwischenablage ans Handy senden", lambda *_: send_clipboard_to_phone()),
+        pystray.MenuItem(
+            lambda _: "Zwischenablage ans Handy senden"
+            + (f" ({winint.hotkey_label(config.get('hotkey'))})" if hotkey_active else ""),
+            lambda *_: send_clipboard_to_phone(),
+        ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem('Ordner "Vom-Handy" öffnen', lambda *_: open_path_in_explorer(config.inbox_dir)),
         pystray.MenuItem('Ordner "An-Handy" öffnen', lambda *_: open_path_in_explorer(config.outbox_dir)),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(
-            "EXIF & GPS entfernen (JPG, PNG, WebP)",
+            "EXIF & GPS aus Fotos und Videos entfernen",
             lambda *_: (config.toggle("strip_exif"), update_tray_state()),
             checked=lambda _: bool(config.get("strip_exif", True)),
         ),
@@ -1308,6 +1480,13 @@ def build_tray_menu() -> pystray.Menu:
             checked=lambda _: bool(config.get("incoming_text_to_clipboard", True)),
         ),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem(
+            "Mit Windows starten",
+            lambda *_: toggle_autostart(),
+            checked=lambda _: winint.is_autostart_enabled(),
+            visible=winint.IS_WINDOWS,
+        ),
+        pystray.MenuItem("Neues Token erzeugen…", lambda *_: renew_token()),
         pystray.MenuItem("config.json öffnen", lambda *_: open_path_in_explorer(CONFIG_PATH)),
         pystray.MenuItem("Beenden", shutdown_app),
     )
@@ -1329,7 +1508,11 @@ def main() -> None:
             tray_notify("WLAN-Brücke", config.load_error)
         start_server_thread()
         start_watcher()
+        start_announcer()
+        start_clipboard_hotkey()
         update_tray_state()
+        if config.is_first_start:
+            show_qr_window()
 
     tray_icon.run(setup=on_tray_ready)
 

@@ -6,3 +6,6 @@ Pillow>=10.4.0
 qrcode>=8.0
 watchdog>=5.0.0
 pyperclip>=1.9.0
+cryptography>=44.0.0
+zeroconf>=0.136.0
+pillow-heif>=0.21.0

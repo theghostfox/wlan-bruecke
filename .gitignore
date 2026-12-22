@@ -17,6 +17,7 @@ __pycache__/
 venv/
 windows/config*.json
 windows/config*.bak
+windows/server-*.pem
 windows/outbox_texts.json
 windows/wlan_bruecke.log
 .pytest_cache/

@@ -1,19 +1,24 @@
-name: Build WLAN-Bruecke APK
+# Dateiname nicht ändern: github.run_number zählt pro Datei und ist der
+# versionCode der App. Finge er neu an, ließen sich Updates nicht installieren.
+name: Build WLAN-Bruecke
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [ "**" ]
     paths-ignore:
       - "README.md"
-      - "windows/**"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  VERSION: 2.0.${{ github.run_number }}
 
 jobs:
-  build:
+  android:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -47,22 +52,87 @@ jobs:
         run: |
           gradle testReleaseUnitTest assembleRelease \
             -PversionCode=${{ github.run_number }} \
-            -PversionName=1.0.${{ github.run_number }}
-
-      - name: Rename APK
-        run: |
-          cp app/build/outputs/apk/release/app-release.apk \
-             WLAN-Bruecke-v1.0.${{ github.run_number }}.apk
+            -PversionName=$VERSION
+          cp app/build/outputs/apk/release/app-release.apk WLAN-Bruecke-v$VERSION.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WLAN-Bruecke-v1.0.${{ github.run_number }}
-          path: WLAN-Bruecke-v1.0.${{ github.run_number }}.apk
+          name: android
+          path: WLAN-Bruecke-v*.apk
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: windows/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r windows/requirements.txt pytest httpx pyinstaller
+
+      - name: Test server
+        run: python -m pytest windows -v
+
+      - name: Build exe
+        run: |
+          python windows/make_icon.py icon.ico
+          pyinstaller --noconfirm --onefile --windowed --name WLAN-Bruecke --icon icon.ico `
+            --collect-submodules zeroconf --collect-all pillow_heif windows/wlan_bruecke.py
+
+      - name: Start exe and check that it answers
+        run: ./windows/smoke_test.ps1 -Exe dist/WLAN-Bruecke.exe
+
+      - name: Upload exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/WLAN-Bruecke.exe
+          if-no-files-found: error
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-screenshot
+          path: smoke-test.png
+          if-no-files-found: ignore
+
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "{android,windows}"
+          merge-multiple: true
+
+      - name: Name exe after version
+        run: mv WLAN-Bruecke.exe WLAN-Bruecke-v$VERSION.exe
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: WLAN-Brücke v1.0.${{ github.run_number }}
-          files: WLAN-Bruecke-v1.0.${{ github.run_number }}.apk
+          tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: WLAN-Brücke v${{ env.VERSION }}
+          files: |
+            WLAN-Bruecke-v${{ env.VERSION }}.apk
+            WLAN-Bruecke-v${{ env.VERSION }}.exe

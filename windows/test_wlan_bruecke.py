@@ -14,13 +14,18 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sys
 import threading
+import time
 
 os.environ.setdefault("PYSTRAY_BACKEND", "dummy")
 
 from fastapi.testclient import TestClient
 from PIL import Image, ImageCms
+import pillow_heif
 import pytest
+
+import windows_integration as winint
 
 SOURCE = Path(__file__).with_name("wlan_bruecke.py")
 TOKEN = "test-token"
@@ -109,6 +114,24 @@ def test_parallel_uploads_with_same_name_lose_nothing(server, client):
     assert contents == set(range(16))
 
 
+def test_repeated_upload_id_does_not_create_a_duplicate(server, client):
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(
+            lambda _: upload(client, "a.bin", b"x" * 2_000_000, upload_id="u1"), range(4)
+        ))
+    assert all(r == results[0] for r in results)
+    assert len(list(server.config.inbox_dir.iterdir())) == 1
+
+
+def test_failed_upload_can_be_retried_with_same_id(server, client, monkeypatch):
+    original = server.sha256_file
+    monkeypatch.setattr(server, "sha256_file", lambda p: 1 / 0)
+    form = {"files": {"file": ("a.bin", b"x")}, "data": {"upload_id": "u1"}}
+    assert client.post("/upload", headers=AUTH, **form).status_code == 500
+    monkeypatch.setattr(server, "sha256_file", original)
+    assert client.post("/upload", headers=AUTH, **form).status_code == 200
+
+
 def test_failed_upload_leaves_no_files(server, client, monkeypatch):
     monkeypatch.setattr(server, "sha256_file", lambda p: 1 / 0)
     r = client.post("/upload", headers=AUTH, files={"file": ("a.bin", b"x")})
@@ -189,6 +212,52 @@ def test_multi_picture_and_cmyk_jpegs(server, client):
             assert r > 200 and g < 60
 
 
+def test_heic_metadata_is_blanked_without_reencoding(server, client):
+    pillow_heif.register_heif_opener()
+    exif = Image.Exif()
+    exif[MAKE] = "GeheimeKamera"
+    exif.get_ifd(GPS_IFD)[1] = "N"
+    buf = io.BytesIO()
+    Image.effect_noise((200, 100), 40).convert("RGB").save(
+        buf, "HEIF", exif=exif.tobytes(), xmp=b"<x:xmpmeta>geheimer Ort</x:xmpmeta>"
+    )
+    upload(client, "a.HEIC", buf.getvalue(), strip_exif="true")
+    raw = (server.config.inbox_dir / "a.heic").read_bytes()
+    assert len(raw) == len(buf.getvalue())
+    assert b"GeheimeKamera" not in raw and b"geheimer Ort" not in raw
+    with Image.open(io.BytesIO(raw)) as after, Image.open(buf) as before:
+        assert not dict(after.getexif())
+        assert after.tobytes() == before.tobytes()
+
+
+def box(kind: bytes, payload: bytes, large=False) -> bytes:
+    if large:
+        return (1).to_bytes(4, "big") + kind + (len(payload) + 16).to_bytes(8, "big") + payload
+    return (len(payload) + 8).to_bytes(4, "big") + kind + payload
+
+
+def test_video_metadata_is_blanked_in_place(server, client):
+    geo = b"+52.5200+013.4050/"
+    trak = box(b"trak", box(b"tkhd", b"T" * 20) + box(b"udta", geo))
+    moov = box(b"moov", box(b"mvhd", b"M" * 20) + trak + box(b"udta", geo) + box(b"meta", geo))
+    media = box(b"mdat", b"udta" + bytes(range(256)), large=True)
+    video = box(b"ftyp", b"isom") + media + moov
+    upload(client, "v.mp4", video, strip_exif="true")
+    raw = (server.config.inbox_dir / "v.mp4").read_bytes()
+    assert len(raw) == len(video)
+    assert geo not in raw
+    assert media in raw and b"T" * 20 in raw and b"M" * 20 in raw
+
+
+def test_broken_video_is_kept_unchanged_and_reported(server, client, monkeypatch):
+    messages = []
+    monkeypatch.setattr(server, "tray_notify", lambda *a: messages.append(a))
+    broken = box(b"udta", b"x" * 10) + b"\xff\xff\xff\xffmoov"
+    upload(client, "v.mp4", broken, strip_exif="true")
+    assert (server.config.inbox_dir / "v.mp4").read_bytes() == broken
+    assert messages
+
+
 # --- Authentifizierung --------------------------------------------------------
 
 @pytest.mark.parametrize("path", ["/ping", "/outbox", "/outbox/x", "/docs", "/openapi.json"])
@@ -253,3 +322,95 @@ def test_occupied_port_is_reported(server, monkeypatch):
         server.config.data.update(host="127.0.0.1", port=s.getsockname()[1])
         server.start_server_thread().join(10)
     assert messages
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def test_https_certificate_matches_the_pairing_link(server):
+    import base64
+    import hashlib
+    import ssl
+    from urllib.parse import parse_qs, urlparse
+
+    port = free_port()
+    server.config.data.update(host="127.0.0.1", port=port)
+    server.start_server_thread()
+    link = urlparse(server.pairing_url("127.0.0.1"))
+    assert link.scheme == "https"
+
+    context = ssl._create_unverified_context()
+    for _ in range(50):
+        try:
+            with socket.create_connection(("127.0.0.1", port), 5) as raw:
+                with context.wrap_socket(raw) as tls:
+                    der = tls.getpeercert(binary_form=True)
+            break
+        except OSError:
+            time.sleep(0.1)
+    digest = base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
+    assert parse_qs(link.query) == {"token": [TOKEN], "fp": [digest]}
+    server.uvicorn_server.should_exit = True
+
+
+def test_identity_survives_restart(tmp_path):
+    first = load_server(tmp_path / "app").get_tls_identity().fingerprint
+    assert load_server(tmp_path / "app").get_tls_identity().fingerprint == first
+
+
+def test_new_token_locks_out_old_phones(server, client, monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    monkeypatch.setattr(server, "show_qr_window", lambda: None)
+    monkeypatch.setattr(winint, "ask_yes_no", lambda *a: True)
+    with client.websocket_connect(f"/events?token={TOKEN}") as ws:
+        assert ws.receive_json()["event"] == "connected"
+        server.renew_token()
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+    assert client.get("/ping", headers=AUTH).status_code == 401
+
+
+@pytest.mark.parametrize("combo,expected", [("ctrl+alt+h", (3, 0x48)), ("Win + F9", (8, 0x78))])
+def test_hotkey_parsing(combo, expected):
+    assert winint.parse_hotkey(combo) == expected
+
+
+@pytest.mark.parametrize("combo", ["h", "ctrl+", "strg+h", "ctrl+f99", "ctrl+ä"])
+def test_invalid_hotkeys(combo):
+    with pytest.raises(ValueError):
+        winint.parse_hotkey(combo)
+
+
+# --- Nur unter Windows --------------------------------------------------------
+
+windows_only = pytest.mark.skipif(sys.platform != "win32", reason="braucht Windows")
+
+
+@windows_only
+def test_autostart_toggle(tmp_path, monkeypatch):
+    monkeypatch.setattr(winint, "RUN_VALUE", "WLAN-Bruecke-Test")
+    assert not winint.is_autostart_enabled()
+    winint.set_autostart(True, tmp_path / "wlan_bruecke.py")
+    assert winint.is_autostart_enabled()
+    winint.set_autostart(False, tmp_path / "wlan_bruecke.py")
+    assert not winint.is_autostart_enabled()
+
+
+@windows_only
+def test_hotkey_fires_and_conflicts_are_reported():
+    import ctypes
+
+    fired = threading.Event()
+    winint.start_hotkey("ctrl+alt+shift+f11", fired.set)
+    with pytest.raises(OSError):
+        winint.start_hotkey("ctrl+alt+shift+f11", fired.set)
+    keys = (0x11, 0x12, 0x10, 0x7A)
+    for key in keys:
+        ctypes.windll.user32.keybd_event(key, 0, 0, 0)
+    for key in reversed(keys):
+        ctypes.windll.user32.keybd_event(key, 0, 2, 0)
+    assert fired.wait(5)
