@@ -162,6 +162,19 @@ def test_animation_survives(server, client):
         assert img.n_frames == 3
 
 
+@pytest.mark.parametrize("strip", ["true", "false"])
+def test_photo_with_gps_blanked_by_android(server, client, strip):
+    """Beim Teilen überschreibt Android die GPS-Werte im EXIF mit Nullen."""
+    data = photo()
+    gps = bytes.fromhex("00000034 00000001 0000001e 00000001 00000000 00000001")
+    assert data.count(gps) == 1
+    upload(client, "a.jpg", data.replace(gps, bytes(len(gps))), strip_exif=strip, resize="true")
+    raw = (server.config.inbox_dir / "a.jpg").read_bytes()
+    assert (b"GeheimeKamera" in raw) == (strip == "false")
+    with Image.open(io.BytesIO(raw)) as img:
+        assert img.size == (200, 400)
+
+
 def test_multi_picture_and_cmyk_jpegs(server, client):
     """MPO: JPEG mit Zusatzbild (Ultra HDR u. a.), kommt so von vielen Handys."""
     a, b = (Image.new("RGB", (60, 40), c) for c in ("red", "blue"))
