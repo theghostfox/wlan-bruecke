@@ -39,13 +39,13 @@ jobs:
             echo "KEYSTORE_FILE=release.keystore" >> $GITHUB_ENV
           fi
 
-      - name: Build Release APK
+      - name: Test and build Release APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          gradle assembleRelease \
+          gradle testReleaseUnitTest assembleRelease \
             -PversionCode=${{ github.run_number }} \
             -PversionName=1.0.${{ github.run_number }}
 

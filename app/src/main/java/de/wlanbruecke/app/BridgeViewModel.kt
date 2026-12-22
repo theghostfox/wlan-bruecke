@@ -5,15 +5,11 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import okhttp3.WebSocket
 
 data class UploadProgress(
     val current: Int,
@@ -55,8 +51,22 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     )
     val uiState: StateFlow<BridgeUiState> = _uiState.asStateFlow()
 
-    private var activeSocket: WebSocket? = null
-    private var reconnectJob: Job? = null
+    private val connection = EventConnection(
+        client = client,
+        scope = viewModelScope,
+        firstRetryMs = 4_000,
+        maxRetryMs = 30_000,
+        onConnected = {
+            _uiState.update { it.copy(wsConnected = true) }
+            refreshAll()
+        },
+        onOutboxUpdated = {
+            viewModelScope.launch(Dispatchers.IO) { loadOutboxInternal() }
+        },
+        onDisconnected = {
+            _uiState.update { it.copy(wsConnected = false, isOnline = false) }
+        }
+    )
     private var inForeground: Boolean = false
 
     init {
@@ -73,7 +83,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         inForeground = true
         if (_uiState.value.isPaired) {
             refreshAll()
-            ensureWebSocket()
+            connectIfForeground()
             if (config.backgroundServiceEnabled && !BridgeBackgroundService.isRunning.value) {
                 BridgeBackgroundService.start(getApplication())
             }
@@ -149,17 +159,19 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 errorMessage = null
             )
         }
-        closeWebSocket()
         refreshAll()
-        if (inForeground) ensureWebSocket()
+        connectIfForeground()
+        restartBackgroundService()
         return true
     }
 
     fun applyManualConfig(rawUrl: String, rawToken: String) {
         val normalized = BridgeConfig.normalizeBaseUrl(rawUrl)
         val trimmedToken = rawToken.trim()
-        if (normalized.isBlank() || trimmedToken.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Bitte PC-Adresse und Token angeben.") }
+        if (normalized == null || trimmedToken.isEmpty()) {
+            _uiState.update {
+                it.copy(errorMessage = "Bitte gültige PC-Adresse (z. B. 192.168.178.20:8765) und Token angeben.")
+            }
             return
         }
         config.savePairing(PairingData(normalized, trimmedToken))
@@ -172,9 +184,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 errorMessage = null
             )
         }
-        closeWebSocket()
         refreshAll()
-        if (inForeground) ensureWebSocket()
+        connectIfForeground()
+        restartBackgroundService()
     }
 
     fun unpair() {
@@ -200,7 +212,8 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                     it.copy(
                         isOnline = true,
                         pcName = ping.device,
-                        errorMessage = null
+                        // Nur die eigene Meldung löschen, nicht etwa einen Upload-Fehler.
+                        errorMessage = it.errorMessage?.takeUnless { msg -> msg.startsWith(OFFLINE_PREFIX) }
                     )
                 }
                 loadOutboxInternal()
@@ -208,7 +221,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update {
                     it.copy(
                         isOnline = false,
-                        errorMessage = "PC nicht erreichbar (${err.message ?: "Offline"})"
+                        errorMessage = "$OFFLINE_PREFIX: ${err.message ?: "Offline"}"
                     )
                 }
             }
@@ -223,44 +236,17 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun ensureWebSocket() {
-        val state = _uiState.value
-        if (!state.isPaired || activeSocket != null) return
-
-        reconnectJob?.cancel()
-        activeSocket = client.openEventSocket(
-            baseUrl = state.baseUrl,
-            token = state.token,
-            onConnected = {
-                _uiState.update { it.copy(wsConnected = true, isOnline = true) }
-            },
-            onOutboxUpdated = {
-                viewModelScope.launch(Dispatchers.IO) { loadOutboxInternal() }
-            },
-            onDisconnected = {
-                activeSocket = null
-                _uiState.update { it.copy(wsConnected = false) }
-                scheduleReconnect()
-            }
-        )
+    private fun connectIfForeground() {
+        if (inForeground) config.pairing?.let { connection.start(it) }
     }
 
-    private fun scheduleReconnect() {
-        if (!inForeground || !_uiState.value.isPaired) return
-        reconnectJob?.cancel()
-        reconnectJob = viewModelScope.launch {
-            delay(4000)
-            if (isActive && inForeground && _uiState.value.isPaired) {
-                ensureWebSocket()
-            }
-        }
+    /** Übergibt dem laufenden Dienst nach einer neuen Kopplung den neuen PC. */
+    private fun restartBackgroundService() {
+        if (config.backgroundServiceEnabled) BridgeBackgroundService.start(getApplication())
     }
 
     private fun closeWebSocket() {
-        reconnectJob?.cancel()
-        reconnectJob = null
-        activeSocket?.close(1000, "Pause")
-        activeSocket = null
+        connection.stop()
         _uiState.update { it.copy(wsConnected = false) }
     }
 
@@ -345,65 +331,44 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun downloadItem(item: OutboxItem) {
+    fun downloadItem(item: OutboxItem) = downloadItems(listOf(item))
+
+    fun downloadAllFiles() = downloadItems(_uiState.value.outboxItems.filter { it.kind != "text" })
+
+    private fun downloadItems(items: List<OutboxItem>) {
         val state = _uiState.value
-        if (!state.isPaired || item.id in state.busyItemIds) return
+        val pending = items.filter { it.id !in state.busyItemIds }
+        if (!state.isPaired || pending.isEmpty()) return
         val appContext = getApplication<Application>()
+        val ids = pending.map { it.id }.toSet()
+        _uiState.update { it.copy(busyItemIds = it.busyItemIds + ids) }
 
         viewModelScope.launch(Dispatchers.IO) {
-            _uiState.update { it.copy(busyItemIds = it.busyItemIds + item.id) }
-            var savedTarget = ""
-            val dlResult = client.downloadOutboxStream(state.baseUrl, state.token, item.id) { stream ->
-                savedTarget = MediaSaver.saveStream(appContext, item, stream)
-            }
-
-            dlResult.onSuccess {
-                if (_uiState.value.autoAck) {
-                    client.ackOutbox(state.baseUrl, state.token, item.id)
-                }
-                loadOutboxInternal()
-                _uiState.update {
-                    it.copy(
-                        busyItemIds = it.busyItemIds - item.id,
-                        statusMessage = "Gespeichert: $savedTarget",
-                        errorMessage = null
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        busyItemIds = it.busyItemIds - item.id,
-                        errorMessage = "Download fehlgeschlagen: ${err.message}"
-                    )
-                }
-            }
-        }
-    }
-
-    fun downloadAllFiles() {
-        val files = _uiState.value.outboxItems.filter { it.kind != "text" }
-        if (files.isEmpty()) return
-        val state = _uiState.value
-        val appContext = getApplication<Application>()
-
-        viewModelScope.launch(Dispatchers.IO) {
-            var saved = 0
-            for (item in files) {
-                _uiState.update { it.copy(busyItemIds = it.busyItemIds + item.id) }
-                val res = client.downloadOutboxStream(state.baseUrl, state.token, item.id) { stream ->
+            val saved = mutableListOf<String>()
+            var lastError: String? = null
+            for (item in pending) {
+                client.downloadOutboxStream(state.baseUrl, state.token, item.id) { stream ->
                     MediaSaver.saveStream(appContext, item, stream)
-                }
-                if (res.isSuccess) {
-                    saved++
+                }.onSuccess { target ->
+                    saved += target
                     if (_uiState.value.autoAck) {
-                        client.ackOutbox(state.baseUrl, state.token, item.id)
+                        client.ackOutbox(state.baseUrl, state.token, item.id).onFailure {
+                            lastError = "Gespeichert, aber am PC nicht abgehakt: ${it.message}"
+                        }
                     }
-                }
+                }.onFailure { lastError = "Download fehlgeschlagen: ${it.message}" }
                 _uiState.update { it.copy(busyItemIds = it.busyItemIds - item.id) }
             }
             loadOutboxInternal()
             _uiState.update {
-                it.copy(statusMessage = "$saved von ${files.size} Datei(en) auf dem Handy gespeichert.")
+                it.copy(
+                    statusMessage = when {
+                        saved.isEmpty() -> null
+                        pending.size == 1 -> "Gespeichert: ${saved.single()}"
+                        else -> "${saved.size} von ${pending.size} Datei(en) auf dem Handy gespeichert."
+                    },
+                    errorMessage = lastError
+                )
             }
         }
     }
@@ -433,5 +398,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         closeWebSocket()
         super.onCleared()
+    }
+
+    private companion object {
+        const val OFFLINE_PREFIX = "Keine Verbindung zum PC"
     }
 }

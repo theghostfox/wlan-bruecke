@@ -2,6 +2,7 @@ package de.wlanbruecke.app
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -18,7 +19,7 @@ object MediaSaver {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             saveViaMediaStore(context, item, input, isImage, isVideo)
         } else {
-            saveLegacy(item, input, isImage, isVideo)
+            saveLegacy(context, item, input, isImage, isVideo)
         }
     }
 
@@ -76,6 +77,7 @@ object MediaSaver {
 
     @Suppress("DEPRECATION")
     private fun saveLegacy(
+        context: Context,
         item: OutboxItem,
         input: InputStream,
         isImage: Boolean,
@@ -90,9 +92,14 @@ object MediaSaver {
         if (!dir.exists()) dir.mkdirs()
 
         val target = uniqueFile(dir, item.name)
-        target.outputStream().use { out ->
-            input.copyTo(out, bufferSize = 64 * 1024)
+        try {
+            target.outputStream().use { out -> input.copyTo(out, bufferSize = 64 * 1024) }
+        } catch (e: Exception) {
+            target.delete()
+            throw e
         }
+        // Ohne Scan taucht die Datei nicht in der Galerie auf.
+        MediaScannerConnection.scanFile(context, arrayOf(target.path), null, null)
         return "$baseDirType/WLAN-Bruecke/${target.name}"
     }
 

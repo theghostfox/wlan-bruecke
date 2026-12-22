@@ -19,16 +19,13 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import okhttp3.WebSocket
+import java.util.concurrent.ConcurrentHashMap
 
 class BridgeBackgroundService : Service() {
 
@@ -39,15 +36,27 @@ class BridgeBackgroundService : Service() {
     private val client = BridgeClient()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private var activeSocket: WebSocket? = null
-    private var reconnectJob: Job? = null
+    private val connection = EventConnection(
+        client = client,
+        scope = serviceScope,
+        firstRetryMs = 15_000,
+        maxRetryMs = 120_000,
+        onConnected = {
+            updateStatusNotification("Verbunden · warte auf PC-Dateien")
+            checkOutboxAndNotify()
+        },
+        onOutboxUpdated = { checkOutboxAndNotify() },
+        onDisconnected = { updateStatusNotification("PC nicht erreichbar · neuer Versuch…") }
+    )
+
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     @Volatile
-    private var isOnWifi: Boolean = false
+    private var statusText = "Warte auf WLAN…"
 
-    private val knownItemIds = LinkedHashSet<String>()
-    private var initialSyncDone = false
+    private val wifiNetworks: MutableSet<Network> = ConcurrentHashMap.newKeySet()
+
+    private val knownItemIds = HashSet<String>()
 
     override fun onCreate() {
         super.onCreate()
@@ -55,7 +64,6 @@ class BridgeBackgroundService : Service() {
         notificationManager = getSystemService(NotificationManager::class.java)
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         createNotificationChannels()
-        registerWifiCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -65,22 +73,28 @@ class BridgeBackgroundService : Service() {
             return START_NOT_STICKY
         }
 
-        if (!config.isPaired) {
+        // Muss vor jedem stopSelf() stehen: Nach startForegroundService() beendet
+        // Android die App, wenn startForeground() ausbleibt. Startet das System den
+        // Dienst selbst neu, kann es den Vordergrund ab Android 12 auch verweigern.
+        val promoted = runCatching { promoteToForeground() }.isSuccess
+        if (!promoted) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val pc = config.pairing
+        if (pc == null) {
             config.backgroundServiceEnabled = false
             stopSelf()
             return START_NOT_STICKY
         }
 
         _isRunning.value = true
-        promoteToForeground("Verbinde im WLAN…")
-
-        isOnWifi = checkCurrentWifi()
-        if (isOnWifi) {
-            connectSocketAndSync()
-        } else {
-            updateStatusNotification("Warte auf WLAN…")
+        if (networkCallback == null) {
+            registerWifiCallback()
+        } else if (wifiNetworks.isNotEmpty()) {
+            connection.start(pc)
         }
-
         return START_STICKY
     }
 
@@ -89,13 +103,13 @@ class BridgeBackgroundService : Service() {
     override fun onDestroy() {
         _isRunning.value = false
         unregisterWifiCallback()
-        closeSocket()
+        connection.stop()
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun promoteToForeground(statusText: String) {
-        val notification = buildServiceNotification(statusText)
+    private fun promoteToForeground() {
+        val notification = buildServiceNotification()
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
@@ -126,7 +140,7 @@ class BridgeBackgroundService : Service() {
         notificationManager.createNotificationChannel(incomingChannel)
     }
 
-    private fun buildServiceNotification(statusText: String): Notification {
+    private fun buildServiceNotification(): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(EXTRA_OPEN_TAB, 1)
@@ -159,15 +173,10 @@ class BridgeBackgroundService : Service() {
             .build()
     }
 
-    private fun updateStatusNotification(statusText: String) {
+    private fun updateStatusNotification(text: String) {
+        statusText = text
         if (!_isRunning.value) return
-        notificationManager.notify(NOTIF_ID_SERVICE, buildServiceNotification(statusText))
-    }
-
-    private fun checkCurrentWifi(): Boolean {
-        val active = connectivityManager.activeNetwork ?: return false
-        val caps = connectivityManager.getNetworkCapabilities(active) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+        notificationManager.notify(NOTIF_ID_SERVICE, buildServiceNotification())
     }
 
     private fun registerWifiCallback() {
@@ -176,15 +185,16 @@ class BridgeBackgroundService : Service() {
             .build()
 
         val callback = object : ConnectivityManager.NetworkCallback() {
+            // Wird beim Registrieren auch für ein bereits verbundenes WLAN aufgerufen.
             override fun onAvailable(network: Network) {
-                isOnWifi = true
-                connectSocketAndSync()
+                wifiNetworks += network
+                config.pairing?.let { connection.start(it) }
             }
 
             override fun onLost(network: Network) {
-                if (!checkCurrentWifi()) {
-                    isOnWifi = false
-                    closeSocket()
+                wifiNetworks -= network
+                if (wifiNetworks.isEmpty()) {
+                    connection.stop()
                     updateStatusNotification("Warte auf WLAN…")
                 }
             }
@@ -200,68 +210,16 @@ class BridgeBackgroundService : Service() {
         networkCallback = null
     }
 
-    private fun connectSocketAndSync() {
-        if (!isOnWifi || !config.isPaired) return
-        if (activeSocket != null) {
-            checkOutboxAndNotify()
-            return
-        }
-
-        reconnectJob?.cancel()
-        activeSocket = client.openEventSocket(
-            baseUrl = config.baseUrl,
-            token = config.token,
-            onConnected = {
-                updateStatusNotification("Verbunden · warte auf PC-Dateien")
-                checkOutboxAndNotify()
-            },
-            onOutboxUpdated = {
-                checkOutboxAndNotify()
-            },
-            onDisconnected = {
-                activeSocket = null
-                if (isOnWifi) {
-                    updateStatusNotification("PC nicht erreichbar · neuer Versuch…")
-                    scheduleReconnect()
-                }
-            }
-        )
-    }
-
-    private fun scheduleReconnect() {
-        if (!isOnWifi || !config.isPaired) return
-        reconnectJob?.cancel()
-        reconnectJob = serviceScope.launch {
-            delay(15_000)
-            if (isActive && isOnWifi && config.isPaired) {
-                connectSocketAndSync()
-            }
-        }
-    }
-
-    private fun closeSocket() {
-        reconnectJob?.cancel()
-        reconnectJob = null
-        activeSocket?.close(1000, "Service paused")
-        activeSocket = null
-    }
-
     private fun checkOutboxAndNotify() {
-        val baseUrl = config.baseUrl
-        val token = config.token
-        if (baseUrl.isBlank() || token.isBlank()) return
+        val pc = config.pairing ?: return
 
         serviceScope.launch {
-            client.fetchOutbox(baseUrl, token).onSuccess { items ->
-                val newItems: List<OutboxItem>
-                val shouldNotify: Boolean
-                synchronized(knownItemIds) {
-                    val currentIds = items.map { it.id }.toSet()
-                    knownItemIds.retainAll(currentIds)
-                    newItems = items.filter { it.id !in knownItemIds }
-                    knownItemIds.addAll(currentIds)
-                    shouldNotify = newItems.isNotEmpty() && !isAppInForeground && (initialSyncDone || items.isNotEmpty())
-                    initialSyncDone = true
+            client.fetchOutbox(pc.baseUrl, pc.token).onSuccess { items ->
+                val newItems = synchronized(knownItemIds) {
+                    val fresh = items.filter { it.id !in knownItemIds }
+                    knownItemIds.clear()
+                    items.mapTo(knownItemIds) { it.id }
+                    fresh
                 }
 
                 val statusLine = if (items.isEmpty()) {
@@ -271,7 +229,7 @@ class BridgeBackgroundService : Service() {
                 }
                 updateStatusNotification(statusLine)
 
-                if (shouldNotify) {
+                if (newItems.isNotEmpty() && !isAppInForeground) {
                     showIncomingNotification(newItems, items.size)
                 }
             }

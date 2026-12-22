@@ -43,46 +43,44 @@ data class UploadResult(
 )
 
 class BridgeClient {
-    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
-        .build()
-
-    fun ping(baseUrl: String, token: String): Result<PingResult> = runCatching {
-        val req = Request.Builder()
-            .url("$baseUrl/ping")
-            .header("X-Auth-Token", token)
-            .get()
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("HTTP ${resp.code}: ${resp.message}")
-            }
-            val json = JSONObject(resp.body?.string() ?: "{}")
+    fun ping(baseUrl: String, token: String): Result<PingResult> =
+        send(baseUrl, token, "/ping", "Ping fehlgeschlagen") { resp ->
+            val json = resp.json()
             PingResult(
                 device = json.optString("device", "Windows-PC"),
                 outboxCount = json.optInt("outbox_count", 0)
             )
         }
-    }
 
-    fun resolveDisplayName(context: Context, uri: Uri): String {
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
+    fun resolveDisplayName(context: Context, uri: Uri): String =
+        queryFileInfo(context, uri).first
+
+    /** Liefert Dateiname und Größe; Größe -1, wenn die Quell-App sie nicht kennt. */
+    private fun queryFileInfo(context: Context, uri: Uri): Pair<String, Long> {
+        var name: String? = null
+        var size = 0L
+        runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        val name = cursor.getString(idx)
-                        if (!name.isNullOrBlank()) return name
-                    }
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) name = cursor.getString(nameIdx)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
                 }
             }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "upload_${System.currentTimeMillis()}.bin"
+        }
+        val fileName = name?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')
+            ?: "upload_${System.currentTimeMillis()}.bin"
+        // Manche Apps melden 0 statt "unbekannt"; OkHttp bräche den Upload dann ab.
+        return fileName to if (size > 0) size else -1L
     }
 
     fun uploadUri(
@@ -90,22 +88,11 @@ class BridgeClient {
         baseUrl: String,
         token: String,
         uri: Uri,
-        session: String = "",
-        prefix: String = ""
-    ): Result<UploadResult> = runCatching {
+        session: String = ""
+    ): Result<UploadResult> {
         val resolver = context.contentResolver
-        val fileName = resolveDisplayName(context, uri)
-        val mime = resolver.getType(uri) ?: "application/octet-stream"
-        var fileSize = -1L
-
-        resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (idx >= 0 && !cursor.isNull(idx)) {
-                    fileSize = cursor.getLong(idx)
-                }
-            }
-        }
+        val (fileName, fileSize) = queryFileInfo(context, uri)
+        val mime = runCatching { resolver.getType(uri) }.getOrNull() ?: "application/octet-stream"
 
         val streamingBody = object : RequestBody() {
             override fun contentType(): MediaType? = mime.toMediaTypeOrNull()
@@ -114,34 +101,18 @@ class BridgeClient {
             override fun writeTo(sink: BufferedSink) {
                 val input = resolver.openInputStream(uri)
                     ?: throw IOException("Datei konnte nicht geöffnet werden: $fileName")
-                input.use { stream ->
-                    sink.writeAll(stream.source())
-                }
+                input.source().use { sink.writeAll(it) }
             }
         }
 
-        val multipartBuilder = MultipartBody.Builder()
+        val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", fileName, streamingBody)
-
-        if (session.isNotBlank()) {
-            multipartBuilder.addFormDataPart("session", session.trim())
-        }
-        if (prefix.isNotBlank()) {
-            multipartBuilder.addFormDataPart("prefix", prefix.trim())
-        }
-
-        val req = Request.Builder()
-            .url("$baseUrl/upload")
-            .header("X-Auth-Token", token)
-            .post(multipartBuilder.build())
+            .addFormDataPart("session", session.trim())
             .build()
 
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Upload fehlgeschlagen (HTTP ${resp.code})")
-            }
-            val json = JSONObject(resp.body?.string() ?: "{}")
+        return send(baseUrl, token, "/upload", "Upload fehlgeschlagen", body) { resp ->
+            val json = resp.json()
             UploadResult(
                 filename = json.optString("filename", fileName),
                 size = json.optLong("size", 0L)
@@ -149,147 +120,94 @@ class BridgeClient {
         }
     }
 
-    fun uploadText(baseUrl: String, token: String, text: String): Result<Boolean> = runCatching {
-        val payload = JSONObject().put("text", text).toString()
-        val req = Request.Builder()
-            .url("$baseUrl/upload/text")
-            .header("X-Auth-Token", token)
-            .post(payload.toRequestBody(jsonMediaType))
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Text-Upload fehlgeschlagen (HTTP ${resp.code})")
-            }
-            true
-        }
+    fun uploadText(baseUrl: String, token: String, text: String): Result<Unit> {
+        val body = JSONObject().put("text", text).toBody()
+        return send(baseUrl, token, "/upload/text", "Text-Upload fehlgeschlagen", body) {}
     }
 
-    fun endSession(baseUrl: String, token: String, session: String, count: Int) {
-        runCatching {
-            val payload = JSONObject()
-                .put("session", session.trim())
-                .put("count", count)
-                .toString()
-            val req = Request.Builder()
-                .url("$baseUrl/session/end")
-                .header("X-Auth-Token", token)
-                .post(payload.toRequestBody(jsonMediaType))
-                .build()
-            client.newCall(req).execute().close()
-        }
+    fun endSession(baseUrl: String, token: String, session: String, count: Int): Result<Unit> {
+        val body = JSONObject().put("session", session.trim()).put("count", count).toBody()
+        return send(baseUrl, token, "/session/end", "Abschluss fehlgeschlagen", body) {}
     }
 
-    fun fetchOutbox(baseUrl: String, token: String): Result<List<OutboxItem>> = runCatching {
-        val req = Request.Builder()
-            .url("$baseUrl/outbox")
-            .header("X-Auth-Token", token)
-            .get()
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Outbox-Fehler (HTTP ${resp.code})")
+    fun fetchOutbox(baseUrl: String, token: String): Result<List<OutboxItem>> =
+        send(baseUrl, token, "/outbox", "Outbox-Fehler") { resp ->
+            val items = resp.json().optJSONArray("items")
+            List(items?.length() ?: 0) { i ->
+                val obj = items!!.getJSONObject(i)
+                OutboxItem(
+                    id = obj.getString("id"),
+                    kind = obj.optString("kind", "file"),
+                    name = obj.optString("name", "datei"),
+                    mime = obj.optString("mime", "application/octet-stream"),
+                    size = obj.optLong("size", 0L),
+                    createdAt = obj.optString("created_at", ""),
+                    text = if (obj.isNull("text")) null else obj.getString("text")
+                )
             }
-            val root = JSONObject(resp.body?.string() ?: "{}")
-            val arr = root.optJSONArray("items")
-            val result = mutableListOf<OutboxItem>()
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    result.add(
-                        OutboxItem(
-                            id = obj.getString("id"),
-                            kind = obj.optString("kind", "file"),
-                            name = obj.optString("name", "datei"),
-                            mime = obj.optString("mime", "application/octet-stream"),
-                            size = obj.optLong("size", 0L),
-                            createdAt = obj.optString("created_at", ""),
-                            text = if (obj.has("text") && !obj.isNull("text")) obj.getString("text") else null
-                        )
-                    )
-                }
-            }
-            result
         }
-    }
 
-    fun downloadOutboxStream(
+    fun <T> downloadOutboxStream(
         baseUrl: String,
         token: String,
         itemId: String,
-        consumer: (InputStream) -> Unit
-    ): Result<Unit> = runCatching {
-        val encodedId = URLEncoder.encode(itemId, "UTF-8")
-        val req = Request.Builder()
-            .url("$baseUrl/outbox/$encodedId")
-            .header("X-Auth-Token", token)
-            .get()
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Download fehlgeschlagen (HTTP ${resp.code})")
-            }
+        consumer: (InputStream) -> T
+    ): Result<T> =
+        send(baseUrl, token, "/outbox/${encode(itemId)}", "Download fehlgeschlagen") { resp ->
             val body = resp.body ?: throw IOException("Leere Antwort vom Server")
             body.byteStream().use(consumer)
         }
+
+    fun ackOutbox(baseUrl: String, token: String, itemId: String): Result<Unit> =
+        send(baseUrl, token, "/outbox/${encode(itemId)}/ack", "Ack fehlgeschlagen", "".toRequestBody()) {}
+
+    fun openEventSocket(baseUrl: String, token: String, listener: WebSocketListener): WebSocket {
+        // OkHttp macht aus http(s):// beim Verbindungsaufbau selbst ws(s)://.
+        val req = Request.Builder().url("$baseUrl/events?token=${encode(token)}").build()
+        return http.newWebSocket(req, listener)
     }
 
-    fun ackOutbox(baseUrl: String, token: String, itemId: String): Result<Boolean> = runCatching {
-        val encodedId = URLEncoder.encode(itemId, "UTF-8")
-        val req = Request.Builder()
-            .url("$baseUrl/outbox/$encodedId/ack")
-            .header("X-Auth-Token", token)
-            .post("".toRequestBody(null))
-            .build()
-
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
-                throw IOException("Ack fehlgeschlagen (HTTP ${resp.code})")
-            }
-            true
-        }
-    }
-
-    fun openEventSocket(
+    /** Sendet eine Anfrage mit Token: GET ohne body, sonst POST. */
+    private fun <T> send(
         baseUrl: String,
         token: String,
-        onConnected: () -> Unit,
-        onOutboxUpdated: () -> Unit,
-        onDisconnected: () -> Unit
-    ): WebSocket {
-        val wsBase = when {
-            baseUrl.startsWith("https://") -> "wss://" + baseUrl.removePrefix("https://")
-            baseUrl.startsWith("http://") -> "ws://" + baseUrl.removePrefix("http://")
-            else -> "ws://$baseUrl"
-        }
-        val encodedToken = URLEncoder.encode(token, "UTF-8")
+        path: String,
+        errorPrefix: String,
+        body: RequestBody? = null,
+        read: (Response) -> T
+    ): Result<T> = runCatching {
         val req = Request.Builder()
-            .url("$wsBase/events?token=$encodedToken")
+            .url("$baseUrl$path")
+            .header("X-Auth-Token", token)
+            .apply { if (body != null) post(body) }
             .build()
 
-        return client.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                onConnected()
+        http.newCall(req).execute().use { resp ->
+            when {
+                resp.code == 401 -> throw IOException("Token abgelehnt, bitte QR-Code neu scannen")
+                !resp.isSuccessful -> throw IOException("$errorPrefix (HTTP ${resp.code})")
             }
+            read(resp)
+        }
+    }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                runCatching {
-                    val event = JSONObject(text).optString("event", "")
-                    if (event == "outbox_updated" || event == "connected") {
-                        onOutboxUpdated()
-                    }
-                }
-            }
+    private fun Response.json() = JSONObject(body?.string() ?: "{}")
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                onDisconnected()
-            }
+    private fun JSONObject.toBody() = toString().toRequestBody(jsonMediaType)
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                onDisconnected()
-            }
-        })
+    private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    private companion object {
+        val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+        // Einmal pro Prozess: App und Hintergrunddienst teilen sich Threads und Verbindungen.
+        val http: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(60, TimeUnit.SECONDS)
+                .writeTimeout(120, TimeUnit.SECONDS)
+                .pingInterval(25, TimeUnit.SECONDS)
+                .build()
+        }
     }
 }

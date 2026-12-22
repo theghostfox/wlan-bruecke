@@ -13,6 +13,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
@@ -24,9 +25,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -49,7 +52,7 @@ import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -83,6 +86,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -103,8 +107,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
 
-        if (savedInstanceState == null) {
+        // Öffnet man die App aus der Übersicht erneut, liefert Android den alten
+        // Teilen-Intent noch einmal; er darf nicht zum zweiten Upload führen.
+        val fromHistory = intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromHistory) {
             handleIncomingIntent(intent)
         }
 
@@ -178,7 +186,7 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
 
-    var selectedTab by remember { mutableIntStateOf(0) }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showSettingsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.requestedTab) {
@@ -199,6 +207,31 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
                 "Ohne Benachrichtigungs-Freigabe kann der Dienst keine Meldungen anzeigen.",
                 Toast.LENGTH_LONG
             ).show()
+        }
+    }
+
+    var pendingDownload by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            pendingDownload?.invoke()
+        } else {
+            Toast.makeText(context, "Ohne Speicher-Freigabe ist kein Download möglich.", Toast.LENGTH_LONG).show()
+        }
+        pendingDownload = null
+    }
+
+    /** Bis Android 9 braucht das Speichern in Bilder/Downloads eine Freigabe. */
+    fun withStoragePermission(download: () -> Unit) {
+        val permission = Manifest.permission.WRITE_EXTERNAL_STORAGE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        ) {
+            download()
+        } else {
+            pendingDownload = download
+            storagePermissionLauncher.launch(permission)
         }
     }
 
@@ -304,6 +337,8 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .imePadding()
         ) {
             state.uploadProgress?.let { prog ->
                 UploadProgressCard(prog)
@@ -376,8 +411,8 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
                         backgroundServiceEnabled = state.backgroundServiceEnabled,
                         onToggleAutoAck = { viewModel.toggleAutoAck(it) },
                         onToggleBackgroundService = { onToggleBackgroundService(it) },
-                        onDownloadAll = { viewModel.downloadAllFiles() },
-                        onDownloadItem = { viewModel.downloadItem(it) },
+                        onDownloadAll = { withStoragePermission { viewModel.downloadAllFiles() } },
+                        onDownloadItem = { item -> withStoragePermission { viewModel.downloadItem(item) } },
                         onAckItem = { viewModel.ackItem(it) },
                         onCopyText = { text ->
                             copyToClipboard(context, text)
@@ -540,7 +575,7 @@ private fun SendToPcTab(
     onSendText: (String) -> Unit,
     readClipboard: () -> String
 ) {
-    var textToSend by remember { mutableStateOf("") }
+    var textToSend by rememberSaveable { mutableStateOf("") }
 
     Column(
         modifier = Modifier
@@ -623,7 +658,7 @@ private fun SendToPcTab(
                         },
                         enabled = textToSend.isNotBlank()
                     ) {
-                        Icon(Icons.Rounded.Send, contentDescription = null)
+                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
                         Text("An PC senden")
                     }
