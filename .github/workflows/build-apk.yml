@@ -95,6 +95,9 @@ jobs:
             --collect-all customtkinter --collect-all tkinterdnd2 `
             --hidden-import main_window windows/wlan_bruecke.py
 
+      - name: Update from v2.0.7 while it is still running
+        run: ./windows/upgrade_test.ps1 -Exe dist/WLAN-Bruecke.exe -Version $env:VERSION
+
       - name: Start exe and check that it answers
         run: ./windows/smoke_test.ps1 -Exe dist/WLAN-Bruecke.exe
 
