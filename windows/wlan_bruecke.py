@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import argparse
 import asyncio
 from collections import OrderedDict
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from datetime import datetime
+import errno
 import hashlib
 from itertools import count
 import json
@@ -17,10 +19,13 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import sys
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import quote
+import urllib.request
 import uuid
 
 from fastapi import (
@@ -40,14 +45,16 @@ from PIL import Image, ImageDraw, ImageGrab, ImageOps, JpegImagePlugin
 from pydantic import BaseModel
 import pyperclip
 import pystray
-import qrcode
 import uvicorn
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
+from backup_store import BackupStore
+from capture_date import capture_timestamp
 from discovery import Announcer
 from media_metadata import HEIF_EXTENSIONS, VIDEO_EXTENSIONS, strip_heif, strip_video
 from tls_identity import TlsIdentity
+from version import VERSION
 import windows_integration as winint
 
 # ==============================================================================
@@ -63,6 +70,8 @@ else:
 CONFIG_PATH = APP_DIR / "config.json"
 OUTBOX_TEXTS_PATH = APP_DIR / "outbox_texts.json"
 LOG_PATH = APP_DIR / "wlan_bruecke.log"
+HISTORY_PATH = APP_DIR / "history.json"
+BACKUP_DB_PATH = APP_DIR / "foto-sicherung.db"
 
 logger = logging.getLogger("wlan_bruecke")
 logger.setLevel(logging.INFO)
@@ -95,6 +104,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "override_ip": "",
     "base_dir": str(Path.home() / "WLAN-Bruecke"),
     "strip_exif": True,
+    "strip_exif_backup": False,
     "resize_images": False,
     "max_image_px": 2000,
     "jpeg_quality": 88,
@@ -102,6 +112,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "incoming_text_to_clipboard": True,
     "open_folder_on_session_end": False,
     "hotkey": "ctrl+alt+h",
+    "send_to_menu": True,
 }
 
 
@@ -174,6 +185,10 @@ class ConfigManager:
     @property
     def inbox_dir(self) -> Path:
         return self.base_dir / "Vom-Handy"
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.base_dir / "Foto-Sicherung"
 
     @property
     def outbox_dir(self) -> Path:
@@ -264,27 +279,40 @@ def pairing_url(ip: str) -> str:
     return f"{url}&fp={identity.fingerprint}" if identity else url
 
 
-def sanitize_name(value: str, fallback: str = "datei") -> str:
+def sanitize_name(value: str, fallback: str = "datei", keep_spaces: bool = False) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value.strip())
-    cleaned = re.sub(r"\s+", "_", cleaned)
-    cleaned = cleaned.strip("._")[:100].rstrip("._")
+    if keep_spaces:
+        cleaned = cleaned[:100].rstrip(". ")  # beides am Ende verbietet Windows
+    else:
+        cleaned = re.sub(r"\s+", "_", cleaned).strip("._")[:100].rstrip("._")
     if WINDOWS_RESERVED_NAME.match(cleaned):
         cleaned = f"_{cleaned}"
     return cleaned or fallback
 
 
-def reserve_target_path(directory: Path, original_filename: str, prefix: str = "") -> Path:
+def sanitize_folder(value: str) -> Path:
+    """Macht aus der Ordnerangabe des Handys einen sicheren relativen Pfad."""
+    parts = [part for part in re.split(r"[/\\]", value) if part.strip(". ")]
+    return Path(*(sanitize_name(part, "ordner", keep_spaces=True) for part in parts[:20]))
+
+
+def reserve_target_path(
+    directory: Path, original_filename: str, prefix: str = "", keep_name: bool = False
+) -> Path:
     """Legt eine leere Datei mit freiem Namen an und gibt ihren Pfad zurück.
 
     Das Anlegen ist atomar, daher bekommen gleichzeitige Uploads nie denselben
-    Namen. Mit prefix wird immer nummeriert (Serie_001.jpg, Serie_002.jpg, …).
+    Namen. Mit prefix wird immer nummeriert (Serie_001.jpg, Serie_002.jpg, …), mit
+    keep_name bleiben Leerzeichen und Schreibweise erhalten.
     """
     orig = Path(original_filename or "upload.bin")
     ext = re.sub(r"[^a-zA-Z0-9.]", "", orig.suffix.lower())[:12]
+    if keep_name:
+        ext = re.sub(r"[^\w.~-]", "", orig.suffix)[:20]
     if prefix:
         stem = sanitize_name(prefix, fallback="serie")
     else:
-        stem = sanitize_name(orig.stem)
+        stem = sanitize_name(orig.stem, keep_spaces=keep_name)
 
     for idx in count(1 if prefix else 0):
         candidate = directory / (f"{stem}_{idx:03d}{ext}" if idx else f"{stem}{ext}")
@@ -298,15 +326,33 @@ def reserve_target_path(directory: Path, original_filename: str, prefix: str = "
     raise AssertionError("unerreichbar")
 
 
-def move_into(src: Path, directory: Path, filename: str, prefix: str = "") -> Path:
+def move_into(
+    src: Path, directory: Path, filename: str, prefix: str = "", keep_name: bool = False
+) -> Path:
     """Verschiebt eine fertige Datei unter einem freien Namen in den Ordner."""
-    target = reserve_target_path(directory, filename, prefix)
+    target = reserve_target_path(directory, filename, prefix, keep_name)
     try:
         os.replace(src, target)
     except OSError:
         target.unlink(missing_ok=True)
         raise
     return target
+
+
+def temporary_path(directory: Path) -> Path:
+    """Versteckter Name für halbfertige Dateien; siehe remove_leftovers()."""
+    return directory / f".{uuid.uuid4().hex}.tmp"
+
+
+def remove_leftovers() -> None:
+    """Räumt halbfertige Dateien weg, die ein Absturz hinterlassen hat."""
+    for root in (config.inbox_dir, config.outbox_dir, config.backup_dir):
+        for path in root.rglob(".*.tmp"):
+            if re.fullmatch(r"\.[0-9a-f]{32}(\.\w+)?\.tmp", path.name):
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink(missing_ok=True)
 
 
 def sha256_file(path: Path) -> str:
@@ -386,18 +432,23 @@ def open_path_in_explorer(path: Path) -> None:
 
 class WebSocketManager:
     def __init__(self) -> None:
-        self._connections: set[WebSocket] = set()
+        self._connections: dict[WebSocket, str] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
-    async def connect(self, ws: WebSocket) -> None:
+    async def connect(self, ws: WebSocket, device: str) -> None:
         await ws.accept()
-        self._connections.add(ws)
+        self._connections[ws] = device
+        ui_changed.set()
 
     def disconnect(self, ws: WebSocket) -> None:
-        self._connections.discard(ws)
+        self._connections.pop(ws, None)
+        ui_changed.set()
+
+    def connected_devices(self) -> list[str]:
+        return sorted(set(self._connections.values()))
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         dead: list[WebSocket] = []
@@ -408,7 +459,7 @@ class WebSocketManager:
             except Exception:
                 dead.append(ws)
         for ws in dead:
-            self._connections.discard(ws)
+            self.disconnect(ws)
 
     async def close_all(self) -> None:
         for ws in list(self._connections):
@@ -427,6 +478,8 @@ class WebSocketManager:
             asyncio.run_coroutine_threadsafe(self.broadcast(payload), self._loop)
 
 
+# Gesetzt, sobald das Fenster etwas neu anzeigen muss.
+ui_changed = threading.Event()
 ws_manager = WebSocketManager()
 
 
@@ -436,6 +489,8 @@ class OutboxManager:
         self._lock = threading.Lock()
         self._texts: list[dict[str, Any]] = []
         self._file_map: dict[str, Path] = {}
+        self._emptied: dict[Path, float] = {}
+        self.latest: list[dict[str, Any]] = []  # letzter Stand für das Fenster
         self._load_texts()
 
     def _load_texts(self) -> None:
@@ -468,62 +523,65 @@ class OutboxManager:
         notify_outbox_changed()
         return item
 
-    def _is_valid_outbox_file(self, path: Path) -> bool:
-        if not path.is_file():
-            return False
-        name_lower = path.name.lower()
-        if name_lower in IGNORED_FILENAMES or name_lower.startswith("."):
-            return False
-        if path.suffix.lower() in IGNORED_SUFFIXES:
-            return False
-        return True
+    @staticmethod
+    def is_ignored(name: str) -> bool:
+        lower = name.lower()
+        return (
+            lower.startswith(".")
+            or lower in IGNORED_FILENAMES
+            or Path(lower).suffix in IGNORED_SUFFIXES
+        )
+
+    def _walk(self) -> list[Path]:
+        """Alle Dateien im Postausgang samt Unterordnern, ohne "Gesendet"."""
+        found: list[Path] = []
+        for folder, subfolders, names in os.walk(config.outbox_dir):
+            subfolders[:] = [d for d in subfolders if not d.startswith(".")]
+            if Path(folder) == config.outbox_dir:
+                subfolders[:] = [d for d in subfolders if d.lower() != "gesendet"]
+            found += [Path(folder, n) for n in names if not self.is_ignored(n)]
+        return found
 
     def list_items(self) -> list[dict[str, Any]]:
         outbox_dir = config.outbox_dir
         outbox_dir.mkdir(parents=True, exist_ok=True)
-        items: list[dict[str, Any]] = []
-        new_file_map: dict[str, Path] = {}
+        file_map: dict[str, Path] = {}
+        files: list[tuple[float, dict[str, Any]]] = []
+        still_writing = False
 
-        with self._lock:
-            for t in self._texts:
-                items.append(dict(t))
-
-        file_entries: list[tuple[float, dict[str, Any], str, Path]] = []
-        for entry in outbox_dir.iterdir():
-            if not self._is_valid_outbox_file(entry):
-                continue
+        for path in self._walk():
             try:
-                with entry.open("rb"):
-                    pass
-                stat = entry.stat()
+                if winint.is_being_written(path):
+                    still_writing = True
+                    continue
+                stat = path.stat()
             except OSError:
                 continue
-
-            item_id = "f_" + hashlib.sha1(entry.name.encode("utf-8")).hexdigest()[:16]
-            mime, _ = mimetypes.guess_type(entry.name)
-            mime = mime or "application/octet-stream"
-            kind = "image" if mime.startswith("image/") else "file"
-
-            file_item = {
+            relative = path.relative_to(outbox_dir)
+            item_id = "f_" + hashlib.sha1(relative.as_posix().encode()).hexdigest()[:16]
+            mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            folder = relative.parent.as_posix()
+            files.append((stat.st_mtime, {
                 "id": item_id,
-                "kind": kind,
-                "name": entry.name,
+                "kind": "image" if mime.startswith("image/") else "file",
+                "name": path.name,
+                "folder": "" if folder == "." else folder,
                 "mime": mime,
                 "size": stat.st_size,
                 "created_at": datetime.fromtimestamp(stat.st_mtime).isoformat(
                     timespec="seconds"
                 ),
-            }
-            file_entries.append((stat.st_mtime, file_item, item_id, entry))
+            }))
+            file_map[item_id] = path
 
-        file_entries.sort(key=lambda x: x[0], reverse=True)
-        for _, file_item, item_id, entry in file_entries:
-            items.append(file_item)
-            new_file_map[item_id] = entry
+        if still_writing:
+            outbox_refresh.request(1.5)
 
+        files.sort(key=lambda entry: entry[0], reverse=True)
         with self._lock:
-            self._file_map = new_file_map
-
+            self._file_map = file_map
+            items = [dict(t) for t in self._texts] + [item for _, item in files]
+            self.latest = items
         return items
 
     def get_file_path(self, item_id: str) -> Path | None:
@@ -543,7 +601,7 @@ class OutboxManager:
                     return dict(item)
         return None
 
-    def ack_item(self, item_id: str) -> bool:
+    def ack_item(self, item_id: str, always_archive: bool = False) -> bool:
         with self._lock:
             remaining = [t for t in self._texts if t["id"] != item_id]
             was_text = len(remaining) < len(self._texts)
@@ -555,19 +613,40 @@ class OutboxManager:
             path = self.get_file_path(item_id)
             if not path:
                 return False
+            folder = path.parent.relative_to(config.outbox_dir)
             try:
-                if config.get("archive_sent_outbox", True):
-                    config.outbox_sent_dir.mkdir(parents=True, exist_ok=True)
-                    move_into(path, config.outbox_sent_dir, path.name)
+                if always_archive or config.get("archive_sent_outbox", True):
+                    target_dir = config.outbox_sent_dir / folder
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    move_into(path, target_dir, path.name, keep_name=True)
                 else:
                     path.unlink()
             except OSError as exc:
                 logger.error("Fehler beim Aufräumen der Outbox-Datei %s: %s", path, exc)
                 return False
+            if folder.parts:
+                self._emptied[path.parent] = time.monotonic()
 
-        # Außerhalb des Locks: notify_outbox_changed() liest die Liste erneut.
-        notify_outbox_changed()
+        outbox_refresh.request()
         return True
+
+    def remove_emptied_folders(self, min_age_seconds: float = 120) -> None:
+        """Entfernt leer gesendete Ordner.
+
+        Erst nach einer Weile, weil der Explorer in denselben Ordner noch kopieren
+        könnte, während das Handy die ersten Dateien schon abgeholt hat.
+        """
+        now = time.monotonic()
+        for folder, emptied_at in list(self._emptied.items()):
+            if now - emptied_at < min_age_seconds:
+                continue
+            del self._emptied[folder]
+            while folder != config.outbox_dir and config.outbox_dir in folder.parents:
+                try:
+                    folder.rmdir()  # scheitert, wenn noch etwas darin liegt
+                except OSError:
+                    break
+                folder = folder.parent
 
     def count(self) -> int:
         return len(self.list_items())
@@ -576,45 +655,140 @@ class OutboxManager:
 outbox_manager = OutboxManager(OUTBOX_TEXTS_PATH)
 
 
+class RefreshTimer:
+    """Fasst viele Änderungen kurz nacheinander zu einer Aktualisierung zusammen."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending = False
+
+    def request(self, delay: float = 0.6) -> None:
+        with self._lock:
+            if self._pending:
+                return
+            self._pending = True
+        timer = threading.Timer(delay, self._run)
+        timer.daemon = True
+        timer.start()
+
+    def _run(self) -> None:
+        with self._lock:
+            self._pending = False
+        notify_outbox_changed()
+
+
+outbox_refresh = RefreshTimer()
+
+
+def add_paths_to_outbox(paths: list[Path]) -> int:
+    """Kopiert Dateien und ganze Ordner in den Postausgang; liefert die Anzahl."""
+    outbox_dir = config.outbox_dir
+    outbox_dir.mkdir(parents=True, exist_ok=True)
+    added = 0
+    for src in paths:
+        src = src.resolve()
+        if src == outbox_dir or src in outbox_dir.parents:
+            tray_notify("Nicht möglich", f"{src.name} enthält den Postausgang selbst.")
+            continue
+        if outbox_dir in src.parents and config.outbox_sent_dir not in src.parents:
+            continue  # liegt schon bereit
+        # Erst unter verstecktem Namen, damit das Handy nichts Halbes abholt.
+        tmp = temporary_path(outbox_dir)
+        try:
+            if src.is_dir():
+                shutil.copytree(src, tmp, ignore=lambda _, names: [
+                    n for n in names if outbox_manager.is_ignored(n)
+                ])
+                target = outbox_dir / src.name
+                for idx in count(2):
+                    if not target.exists() and target.name.lower() != "gesendet":
+                        break
+                    target = outbox_dir / f"{src.name} ({idx})"
+                os.replace(tmp, target)
+            else:
+                shutil.copy2(src, tmp)
+                move_into(tmp, outbox_dir, src.name, keep_name=True)
+            added += 1
+        except OSError as exc:
+            logger.error("Konnte %s nicht in den Postausgang kopieren: %s", src, exc)
+            tray_notify("Kopieren fehlgeschlagen", f"{src.name}: {exc.strerror or exc}"[:200])
+            if tmp.is_dir():
+                shutil.rmtree(tmp, ignore_errors=True)
+            else:
+                tmp.unlink(missing_ok=True)
+    if added:
+        notify_outbox_changed()
+    return added
+
+
+# ==============================================================================
+# Verlauf empfangener Dateien & Foto-Sicherung
+# ==============================================================================
+
+class History:
+    """Die zuletzt empfangenen Dateien und Texte, für das Fenster."""
+
+    MAX_ENTRIES = 50
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._lock = threading.Lock()
+        try:
+            self._entries: list[dict[str, Any]] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._entries = []
+
+    def add(self, kind: str, title: str, path: Path, device: str = "") -> None:
+        now = time.time()
+        with self._lock:
+            last = self._entries[0] if self._entries else None
+            if (
+                kind == "backup" and last and last["kind"] == "backup"
+                and last["device"] == device and now - last["time"] < 1800
+            ):
+                # Eine laufende Sicherung bleibt eine Zeile, sonst verdrängt sie alles.
+                last.update(count=last["count"] + 1, time=now, path=str(path))
+            else:
+                self._entries.insert(0, {
+                    "kind": kind, "title": title, "path": str(path),
+                    "device": device, "time": now, "count": 1,
+                })
+            del self._entries[self.MAX_ENTRIES:]
+            tmp = self._path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(self._entries, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self._path)
+        ui_changed.set()
+
+    def entries(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(e) for e in self._entries]
+
+
+history = History(HISTORY_PATH)
+backup_store = BackupStore(BACKUP_DB_PATH)
+
+
 # ==============================================================================
 # Watchdog für den Ordner "An-Handy"
 # ==============================================================================
 
 class OutboxWatcherHandler(FileSystemEventHandler):
-    def __init__(self) -> None:
-        self._timer: threading.Timer | None = None
-        self._lock = threading.Lock()
-
-    def _schedule_refresh(self, src_path: str) -> None:
-        try:
-            rel = Path(src_path).resolve().relative_to(config.outbox_dir.resolve())
-            if rel.parts and rel.parts[0].lower() == "gesendet":
+    def on_any_event(self, event: Any) -> None:
+        if event.event_type not in {"created", "modified", "deleted", "moved"}:
+            return
+        # Bei "moved" zählen Quelle und Ziel: Ein Ordner kann hinaus- oder hineinwandern.
+        for raw in (event.src_path, getattr(event, "dest_path", "")):
+            if raw and self._concerns_phone(Path(os.fsdecode(raw))):
+                outbox_refresh.request()
                 return
-        except Exception:
-            pass
 
-        with self._lock:
-            if self._timer:
-                self._timer.cancel()
-            self._timer = threading.Timer(0.6, notify_outbox_changed)
-            self._timer.daemon = True
-            self._timer.start()
-
-    def on_created(self, event: Any) -> None:
-        if not event.is_directory:
-            self._schedule_refresh(event.src_path)
-
-    def on_modified(self, event: Any) -> None:
-        if not event.is_directory:
-            self._schedule_refresh(event.src_path)
-
-    def on_deleted(self, event: Any) -> None:
-        if not event.is_directory:
-            self._schedule_refresh(event.src_path)
-
-    def on_moved(self, event: Any) -> None:
-        if not event.is_directory:
-            self._schedule_refresh(event.dest_path)
+    @staticmethod
+    def _concerns_phone(path: Path) -> bool:
+        try:
+            parts = path.relative_to(config.outbox_dir).parts
+        except ValueError:
+            return False
+        return bool(parts) and parts[0].lower() != "gesendet" and not parts[0].startswith(".")
 
 
 # ==============================================================================
@@ -633,6 +807,16 @@ class TextUploadPayload(BaseModel):
     text: str
 
 
+class BackupCheckPayload(BaseModel):
+    device: str
+    hashes: list[str]
+
+
+class ControlPayload(BaseModel):
+    action: str
+    paths: list[str] = []
+
+
 class SessionEndPayload(BaseModel):
     session: str = ""
     count: int = 0
@@ -646,7 +830,7 @@ async def lifespan(app: FastAPI):
     logger.info("HTTP/WebSocket-Server wird beendet.")
 
 
-app = FastAPI(title="WLAN-Foto-Brücke", version="2.0", lifespan=lifespan)
+app = FastAPI(title="WLAN-Foto-Brücke", version=VERSION, lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -671,7 +855,7 @@ def ping() -> dict[str, Any]:
     return {
         "status": "ok",
         "device": socket.gethostname(),
-        "version": "2.0",
+        "version": VERSION,
         "outbox_count": outbox_manager.count(),
     }
 
@@ -744,6 +928,30 @@ class UploadLog:
 upload_log = UploadLog()
 
 
+@app.post("/backup/check")
+def backup_check(payload: BackupCheckPayload) -> dict[str, Any]:
+    """Sagt dem Handy, welche seiner Fotos hier noch fehlen."""
+    device = sanitize_name(payload.device, "Handy", keep_spaces=True)
+    return {
+        "backup_id": backup_store.backup_id,
+        "missing": backup_store.missing(device, payload.hashes),
+    }
+
+
+@app.post("/control")
+def control(payload: ControlPayload, request: Request) -> dict[str, Any]:
+    """Nimmt Aufträge eines zweiten Programmstarts auf demselben PC an."""
+    if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+        raise HTTPException(status_code=403, detail="Nur vom PC selbst erlaubt")
+    if payload.action == "send":
+        send_paths_in_background([Path(p) for p in payload.paths])
+    elif payload.action == "show":
+        show_window()
+    else:
+        raise HTTPException(status_code=400, detail="Unbekannter Auftrag")
+    return {"status": "ok"}
+
+
 @app.post("/upload")
 def upload_file(
     file: UploadFile = File(...),
@@ -752,46 +960,128 @@ def upload_file(
     strip_exif: bool | None = Form(default=None),
     resize: bool | None = Form(default=None),
     upload_id: str = Form(default=""),
+    folder: str = Form(default=""),
+    taken_at: int = Form(default=0),
+    kind: str = Form(default=""),
+    device: str = Form(default=""),
+    sha256: str = Form(default=""),
 ) -> dict[str, Any]:
-    use_strip = config.get("strip_exif", True) if strip_exif is None else strip_exif
-    use_resize = config.get("resize_images", False) if resize is None else resize
-    return upload_log.run_once(
-        upload_id, lambda: save_upload(file, session, prefix, use_strip, use_resize)
-    )
+    if kind == "backup":
+        save = lambda: save_backup(file, device, sha256, taken_at)
+    else:
+        strip = config.get("strip_exif", True) if strip_exif is None else strip_exif
+        shrink = config.get("resize_images", False) if resize is None else resize
+        save = lambda: save_upload(file, session, prefix, folder, taken_at, strip, shrink)
+    return upload_log.run_once(upload_id, save)
 
 
 def save_upload(
-    file: UploadFile, session: str, prefix: str, strip: bool, resize: bool
+    file: UploadFile,
+    session: str,
+    prefix: str,
+    folder: str,
+    taken_at: int,
+    strip: bool,
+    resize: bool,
 ) -> dict[str, Any]:
     clean_session = sanitize_name(session, fallback="")
-    target_dir = config.inbox_dir / clean_session
-    target_dir.mkdir(parents=True, exist_ok=True)
-
-    name = file.filename or f"upload_{datetime.now():%H%M%S}.bin"
-    raw_tmp = target_dir / f".{uuid.uuid4().hex}.raw.tmp"
-    proc_tmp = target_dir / f".{uuid.uuid4().hex}.proc.tmp"
-    try:
-        with raw_tmp.open("wb") as out_f:
-            shutil.copyfileobj(file.file, out_f, 1024 * 1024)
-        ready = prepare_upload(raw_tmp, proc_tmp, name, strip, resize)
-        size = ready.stat().st_size
-        digest = sha256_file(ready)
-        final_path = move_into(ready, target_dir, name, prefix.strip() or clean_session)
-    except Exception as exc:
-        logger.error("Upload fehlgeschlagen: %s", exc)
-        raise HTTPException(status_code=500, detail="Speichern fehlgeschlagen") from exc
-    finally:
-        raw_tmp.unlink(missing_ok=True)
-        proc_tmp.unlink(missing_ok=True)
-
-    logger.info("Empfangen: %s (%d Bytes)", final_path, size)
+    subfolder = sanitize_folder(folder)
+    # In übertragenen Ordnern bleiben die Dateinamen, sonst heißt die Serie wie der Ordner.
+    in_folder = bool(subfolder.parts)
+    path, size, digest = store_file(
+        file,
+        config.inbox_dir / clean_session / subfolder,
+        prefix=prefix.strip() or ("" if in_folder else clean_session),
+        keep_name=in_folder,
+        taken_at=taken_at,
+        strip=strip,
+        resize=resize,
+    )
+    history.add("file", path.name, path)
     return {
         "status": "ok",
-        "filename": final_path.name,
+        "filename": path.name,
         "session": clean_session,
         "size": size,
         "sha256": digest,
     }
+
+
+def save_backup(
+    file: UploadFile, device: str, sha256: str, taken_at: int
+) -> dict[str, Any]:
+    clean_device = sanitize_name(device, "Handy", keep_spaces=True)
+    if backup_store.contains(clean_device, sha256):
+        return {"status": "ok", "filename": file.filename, "size": 0, "sha256": sha256}
+    path, size, digest = store_file(
+        file,
+        config.backup_dir / clean_device,
+        keep_name=True,
+        taken_at=taken_at,
+        strip=config.get("strip_exif_backup", False),
+        by_month=True,
+        expected_sha256=sha256,
+    )
+    backup_store.add(clean_device, sha256, path, size)
+    history.add("backup", "Foto-Sicherung", path, clean_device)
+    return {"status": "ok", "filename": path.name, "size": size, "sha256": digest}
+
+
+def store_file(
+    file: UploadFile,
+    target_dir: Path,
+    *,
+    prefix: str = "",
+    keep_name: bool = False,
+    taken_at: int = 0,
+    strip: bool = False,
+    resize: bool = False,
+    by_month: bool = False,
+    expected_sha256: str = "",
+) -> tuple[Path, int, str]:
+    """Speichert eine empfangene Datei; liefert Pfad, Größe und Prüfsumme."""
+    name = file.filename or f"upload_{datetime.now():%H%M%S}.bin"
+    ext = Path(name).suffix.lower()
+    # Bis zum Schluss im Eingang, damit leere Zielordner gar nicht erst entstehen.
+    config.inbox_dir.mkdir(parents=True, exist_ok=True)
+    raw_tmp = temporary_path(config.inbox_dir)
+    proc_tmp = temporary_path(config.inbox_dir)
+    try:
+        with raw_tmp.open("wb") as out_f:
+            shutil.copyfileobj(file.file, out_f, 1024 * 1024)
+        if expected_sha256 and sha256_file(raw_tmp) != expected_sha256.lower():
+            raise ValueError("Prüfsumme stimmt nicht, Datei kam beschädigt an")
+
+        taken = capture_timestamp(raw_tmp, ext, taken_at)
+        ready = prepare_upload(raw_tmp, proc_tmp, name, strip, resize)
+        size = ready.stat().st_size
+        digest = sha256_file(ready)
+        if by_month:
+            target_dir = target_dir / f"{datetime.fromtimestamp(taken or time.time()):%Y-%m}"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        final_path = move_into(ready, target_dir, name, prefix, keep_name)
+    except Exception as exc:
+        logger.error("Upload fehlgeschlagen (%s): %s", name, exc)
+        reason = "Festplatte am PC ist voll" if is_disk_full(exc) else "Speichern fehlgeschlagen"
+        raise HTTPException(status_code=500, detail=reason) from exc
+    finally:
+        raw_tmp.unlink(missing_ok=True)
+        proc_tmp.unlink(missing_ok=True)
+
+    if taken:
+        try:
+            winint.set_file_date(final_path, taken)
+        except OSError as exc:
+            logger.warning("Aufnahmedatum nicht gesetzt für %s: %s", final_path, exc)
+    logger.info("Empfangen: %s (%d Bytes)", final_path, size)
+    return final_path, size, digest
+
+
+def is_disk_full(exc: Exception) -> bool:
+    ERROR_DISK_FULL = 112
+    return isinstance(exc, OSError) and (
+        exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == ERROR_DISK_FULL
+    )
 
 
 @app.post("/upload/text")
@@ -812,6 +1102,7 @@ def upload_text(payload: TextUploadPayload) -> dict[str, Any]:
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with notes_path.open("a", encoding="utf-8") as f:
         f.write(f"[{timestamp}] {text}\n")
+    history.add("text", " ".join(text.split())[:80], notes_path)
 
     preview = text if len(text) <= 80 else text[:77] + "..."
     tray_notify("Text vom Handy empfangen", preview)
@@ -865,11 +1156,15 @@ def ack_outbox_item(item_id: str) -> dict[str, Any]:
 
 
 @app.websocket("/events")
-async def websocket_events(ws: WebSocket, token: str | None = Query(default=None)):
+async def websocket_events(
+    ws: WebSocket,
+    token: str | None = Query(default=None),
+    device: str = Query(default="Browser"),
+):
     if not verify_token_value(token):
         await ws.close(code=4401)
         return
-    await ws_manager.connect(ws)
+    await ws_manager.connect(ws, device[:40])
     try:
         outbox_count = await run_in_threadpool(outbox_manager.count)
         await ws.send_json({"event": "connected", "outbox_count": outbox_count})
@@ -1104,6 +1399,29 @@ async def mobile_index() -> HTMLResponse:
 # Zwischenablage -> Handy (Bilder, kopierte Explorer-Dateien & Text)
 # ==============================================================================
 
+copy_status = ""  # Text für das Fenster, solange kopiert wird
+
+
+def send_paths_in_background(paths: list[Path]) -> None:
+    """Legt Dateien und Ordner in den Postausgang, ohne Fenster oder Tray zu blockieren."""
+
+    def run() -> None:
+        global copy_status
+        copy_status = f"Kopiere {len(paths)} Element(e)…" if len(paths) > 1 else f"Kopiere {paths[0].name}…"
+        ui_changed.set()
+        try:
+            added = add_paths_to_outbox(paths)
+        finally:
+            copy_status = ""
+            ui_changed.set()
+        if added:
+            what = paths[0].name if len(paths) == 1 else f"{added} Elemente"
+            tray_notify("Bereit für das Handy", what[:200])
+
+    if paths:
+        threading.Thread(target=run, daemon=True).start()
+
+
 def send_clipboard_to_phone() -> None:
     outbox_dir = config.outbox_dir
     outbox_dir.mkdir(parents=True, exist_ok=True)
@@ -1116,7 +1434,7 @@ def send_clipboard_to_phone() -> None:
 
     if isinstance(clip_obj, Image.Image):
         stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        tmp = outbox_dir / f".{uuid.uuid4().hex}.tmp"
+        tmp = temporary_path(outbox_dir)
         clip_obj.save(tmp, format="PNG")
         target = move_into(tmp, outbox_dir, f"Screenshot_{stamp}.png")
         notify_outbox_changed()
@@ -1124,18 +1442,8 @@ def send_clipboard_to_phone() -> None:
         return
 
     if isinstance(clip_obj, list):
-        copied = 0
-        for raw_path in clip_obj:
-            src = Path(raw_path)
-            if src.is_file():
-                tmp = outbox_dir / f".{uuid.uuid4().hex}.tmp"
-                shutil.copy2(src, tmp)
-                move_into(tmp, outbox_dir, src.name)
-                copied += 1
-        if copied > 0:
-            notify_outbox_changed()
-            tray_notify("An Handy gesendet", f"{copied} Datei(en) in den Postausgang gelegt.")
-            return
+        send_paths_in_background([Path(p) for p in clip_obj])
+        return
 
     try:
         text = pyperclip.paste()
@@ -1154,119 +1462,16 @@ def send_clipboard_to_phone() -> None:
 
 
 # ==============================================================================
-# QR-Code-Fenster (Tkinter im eigenen Thread)
+# Fenster (siehe main_window.py)
 # ==============================================================================
 
-_qr_lock = threading.Lock()
+window: Any = None
 
 
-def show_qr_window() -> None:
-    if not _qr_lock.acquire(blocking=False):
-        return
-
-    def _run_tk() -> None:
-        try:
-            import tkinter as tk
-            from tkinter import ttk
-            from PIL import ImageTk
-
-            root = tk.Tk()
-            root.title("WLAN-Brücke – Handy koppeln")
-            root.resizable(False, False)
-            root.attributes("-topmost", True)
-
-            candidates = get_local_ipv4_candidates()
-            preferred = get_preferred_ip()
-            if preferred not in candidates:
-                candidates.insert(0, preferred)
-
-            frame = ttk.Frame(root, padding=16)
-            frame.pack(fill="both", expand=True)
-
-            ttk.Label(
-                frame,
-                text="Mit der WLAN-Brücke-App scannen:",
-                font=("Segoe UI", 10, "bold"),
-            ).pack(pady=(0, 2))
-            ttk.Label(
-                frame,
-                text="Die normale Handykamera öffnet stattdessen die Weboberfläche.",
-                font=("Segoe UI", 8),
-            ).pack(pady=(0, 8))
-
-            ip_row = ttk.Frame(frame)
-            ip_row.pack(fill="x", pady=(0, 10))
-            ttk.Label(ip_row, text="PC-IP:").pack(side="left", padx=(0, 6))
-            ip_var = tk.StringVar(value=preferred)
-            ip_combo = ttk.Combobox(
-                ip_row, textvariable=ip_var, values=candidates, width=18, state="readonly"
-            )
-            ip_combo.pack(side="left", padx=(0, 6))
-
-            qr_label = ttk.Label(frame)
-            qr_label.pack(pady=4)
-
-            url_var = tk.StringVar()
-            url_entry = ttk.Entry(frame, textvariable=url_var, width=48, state="readonly")
-            url_entry.pack(pady=(8, 10))
-
-            status_var = tk.StringVar(value="")
-
-            def render_qr(*_: Any) -> None:
-                pair_url = pairing_url(ip_var.get().strip())
-                if pair_url == url_var.get():
-                    return
-                url_var.set(pair_url)
-                qr = qrcode.QRCode(box_size=6, border=2)
-                qr.add_data(pair_url)
-                qr.make(fit=True)
-                img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
-                photo = ImageTk.PhotoImage(img)
-                qr_label.configure(image=photo)
-                qr_label.image = photo
-
-            def save_default_ip() -> None:
-                # Ist es ohnehin die automatisch erkannte IP, nichts festschreiben:
-                # sonst zeigt der QR-Code nach einem IP-Wechsel die alte Adresse.
-                chosen = ip_var.get().strip()
-                automatic = get_local_ipv4_candidates()[0]
-                config.set("override_ip", "" if chosen == automatic else chosen)
-                status_var.set("Standard-IP gespeichert.")
-                update_tray_state()
-
-            def copy_url() -> None:
-                pyperclip.copy(url_var.get())
-                status_var.set("Link in Zwischenablage kopiert.")
-
-            ip_combo.bind("<<ComboboxSelected>>", render_qr)
-
-            def keep_current() -> None:
-                render_qr()  # zeigt ein neu erzeugtes Token sofort an
-                root.after(1000, keep_current)
-
-            keep_current()
-
-            btn_row = ttk.Frame(frame)
-            btn_row.pack(fill="x", pady=(4, 0))
-            ttk.Button(btn_row, text="IP speichern", command=save_default_ip).pack(
-                side="left", padx=(0, 6)
-            )
-            ttk.Button(btn_row, text="Link kopieren", command=copy_url).pack(
-                side="left", padx=(0, 6)
-            )
-            ttk.Button(btn_row, text="Schließen", command=root.destroy).pack(side="right")
-
-            ttk.Label(frame, textvariable=status_var, foreground="#15803d").pack(
-                pady=(6, 0)
-            )
-
-            root.mainloop()
-        except Exception as exc:
-            logger.error("Fehler im QR-Fenster: %s", exc)
-        finally:
-            _qr_lock.release()
-
-    threading.Thread(target=_run_tk, daemon=True).start()
+def show_window(page: str = "") -> None:
+    """Holt das Fenster nach vorn, aus jedem Thread aufrufbar."""
+    if window:
+        window.request_show(page)
 
 
 # ==============================================================================
@@ -1332,6 +1537,7 @@ def notify_outbox_changed() -> None:
         {"event": "outbox_updated", "outbox_count": outbox_count}
     )
     update_tray_state(outbox_count)
+    ui_changed.set()
 
 
 def start_server_thread() -> threading.Thread:
@@ -1373,8 +1579,10 @@ def start_server_thread() -> threading.Thread:
 
 def start_watcher() -> None:
     global observer
+    if observer:
+        observer.stop()
     observer = Observer()
-    observer.schedule(OutboxWatcherHandler(), str(config.outbox_dir), recursive=False)
+    observer.schedule(OutboxWatcherHandler(), str(config.outbox_dir), recursive=True)
     observer.daemon = True
     observer.start()
 
@@ -1418,19 +1626,49 @@ def renew_token() -> None:
     config.set("token", secrets.token_urlsafe(24))
     ws_manager.close_all_threadsafe()
     logger.info("Neues Token erzeugt")
-    show_qr_window()
+    show_window("Koppeln")
 
 
-def toggle_autostart() -> None:
+def set_autostart(enabled: bool) -> None:
     try:
-        winint.set_autostart(not winint.is_autostart_enabled(), Path(__file__).resolve())
+        winint.set_autostart(enabled, SCRIPT_PATH)
     except OSError as exc:
         logger.error("Autostart konnte nicht geändert werden: %s", exc)
         tray_notify("Autostart nicht geändert", str(exc)[:200])
-    update_tray_state()
 
 
-def shutdown_app(icon: pystray.Icon, item: Any) -> None:
+def set_send_to_menu(enabled: bool) -> None:
+    config.set("send_to_menu", enabled)
+    if not winint.IS_WINDOWS:
+        return
+    try:
+        winint.set_send_to(enabled, SCRIPT_PATH)
+    except Exception as exc:
+        logger.warning("Eintrag in „Senden an“ nicht geändert: %s", exc)
+
+
+def change_base_dir(folder: Path) -> None:
+    """Neuer Speicherort. Vorhandene Dateien bleiben, wo sie sind."""
+    (folder / "Vom-Handy").mkdir(parents=True, exist_ok=True)  # wirft, wenn nicht beschreibbar
+    config.set("base_dir", str(folder))
+    config.ensure_directories()
+    start_watcher()
+    notify_outbox_changed()
+
+
+def maintenance_loop() -> None:
+    while True:
+        time.sleep(60)
+        outbox_manager.remove_emptied_folders()
+
+
+def quit_app() -> None:
+    """Beendet das Programm; der Rest passiert nach dem Ende der Fensterschleife."""
+    if window:
+        window.request_quit()
+
+
+def stop_services() -> None:
     logger.info("Beende WLAN-Brücke…")
     if announcer:
         announcer.stop()
@@ -1438,62 +1676,109 @@ def shutdown_app(icon: pystray.Icon, item: Any) -> None:
         observer.stop()
     if uvicorn_server:
         uvicorn_server.should_exit = True
-    icon.stop()
+    if tray_icon:
+        tray_icon.stop()
 
 
 def build_tray_menu() -> pystray.Menu:
     return pystray.Menu(
+        pystray.MenuItem("Fenster öffnen", lambda *_: show_window(), default=True),
         pystray.MenuItem(
-            lambda _: status_line(outbox_manager.count()),
-            None,
-            enabled=False,
+            lambda _: status_line(len(outbox_manager.latest)), None, enabled=False
         ),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem("QR-Code zum Koppeln zeigen", lambda *_: show_qr_window(), default=True),
         pystray.MenuItem(
             lambda _: "Zwischenablage ans Handy senden"
             + (f" ({winint.hotkey_label(config.get('hotkey'))})" if hotkey_active else ""),
             lambda *_: send_clipboard_to_phone(),
         ),
-        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Handy koppeln", lambda *_: show_window("Koppeln")),
         pystray.MenuItem('Ordner "Vom-Handy" öffnen', lambda *_: open_path_in_explorer(config.inbox_dir)),
         pystray.MenuItem('Ordner "An-Handy" öffnen', lambda *_: open_path_in_explorer(config.outbox_dir)),
         pystray.Menu.SEPARATOR,
-        pystray.MenuItem(
-            "EXIF & GPS aus Fotos und Videos entfernen",
-            lambda *_: (config.toggle("strip_exif"), update_tray_state()),
-            checked=lambda _: bool(config.get("strip_exif", True)),
-        ),
-        pystray.MenuItem(
-            lambda _: f"Fotos verkleinern (max. {config.get('max_image_px', 2000)} px)",
-            lambda *_: (config.toggle("resize_images"), update_tray_state()),
-            checked=lambda _: bool(config.get("resize_images", False)),
-        ),
-        pystray.MenuItem(
-            "Gesendete Outbox archivieren",
-            lambda *_: (config.toggle("archive_sent_outbox"), update_tray_state()),
-            checked=lambda _: bool(config.get("archive_sent_outbox", True)),
-        ),
-        pystray.MenuItem(
-            "Handy-Text in Zwischenablage",
-            lambda *_: (config.toggle("incoming_text_to_clipboard"), update_tray_state()),
-            checked=lambda _: bool(config.get("incoming_text_to_clipboard", True)),
-        ),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem(
-            "Mit Windows starten",
-            lambda *_: toggle_autostart(),
-            checked=lambda _: winint.is_autostart_enabled(),
-            visible=winint.IS_WINDOWS,
-        ),
-        pystray.MenuItem("Neues Token erzeugen…", lambda *_: renew_token()),
-        pystray.MenuItem("config.json öffnen", lambda *_: open_path_in_explorer(CONFIG_PATH)),
-        pystray.MenuItem("Beenden", shutdown_app),
+        pystray.MenuItem("Beenden", lambda *_: quit_app()),
     )
 
 
-def main() -> None:
-    global tray_icon
+# ==============================================================================
+# Programmstart
+# ==============================================================================
+
+SCRIPT_PATH = Path(__file__).resolve()
+
+
+def local_request(path: str, payload: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Fragt eine schon laufende WLAN-Brücke auf diesem PC; None, wenn keine antwortet."""
+    identity = get_tls_identity()
+    context = None
+    if identity:
+        context = ssl.create_default_context(cafile=str(identity.cert_path))
+        context.check_hostname = False  # geprüft wird das eigene Zertifikat, nicht der Name
+    request = urllib.request.Request(
+        f"{'https' if identity else 'http'}://127.0.0.1:{config.get('port')}{path}",
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"X-Auth-Token": config.get("token"), "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5, context=context) as response:
+            return json.loads(response.read())
+    except (OSError, ValueError):
+        return None
+
+
+def hand_over_to_running_instance(send: list[str], background: bool) -> bool:
+    """Läuft das Programm schon, übernimmt es den Auftrag und dieser Start endet."""
+    running = local_request("/ping")
+    if running is None:
+        return False
+    if running.get("version") == VERSION:
+        if send:
+            local_request("/control", {"action": "send", "paths": send})
+        elif not background:
+            local_request("/control", {"action": "show"})
+        return True
+    if background:
+        return True
+
+    port = int(config.get("port", 8765))
+    process = winint.find_running_instance(port)
+    if process and winint.ask_yes_no(
+        "WLAN-Brücke",
+        "Es läuft noch eine andere Version der WLAN-Brücke. Soll diese hier sie ersetzen?\n\n"
+        "Kopplung und Einstellungen bleiben erhalten.",
+    ):
+        if winint.stop_process(process):
+            logger.info("Andere Version %s beendet", running.get("version"))
+            time.sleep(1)
+            return False
+        winint.show_message(
+            "WLAN-Brücke",
+            "Die laufende Version ließ sich nicht beenden. Bitte über das Symbol neben der "
+            "Uhr beenden und dann neu starten.",
+        )
+    return True
+
+
+def main(argv: list[str] | None = None) -> None:
+    global tray_icon, window
+    parser = argparse.ArgumentParser(prog="WLAN-Bruecke")
+    parser.add_argument(winint.BACKGROUND_FLAG, dest="background", action="store_true",
+                        help="ohne Fenster starten (Autostart)")
+    parser.add_argument(winint.SEND_FLAG, dest="send", nargs="*", default=[], metavar="PFAD",
+                        help="Dateien oder Ordner ans Handy schicken")
+    args = parser.parse_args(argv)
+
+    if hand_over_to_running_instance(args.send, args.background):
+        return
+
+    from main_window import MainWindow
+
+    window = MainWindow(sys.modules[__name__])
+    if config.is_first_start:
+        window.request_show("Koppeln")
+    elif not args.background and not args.send:
+        window.request_show()
+
     tray_icon = pystray.Icon(
         name="wlan_bruecke",
         icon=create_tray_image(),
@@ -1506,16 +1791,26 @@ def main() -> None:
         icon.visible = True
         if config.load_error:
             tray_notify("WLAN-Brücke", config.load_error)
+        remove_leftovers()
         start_server_thread()
         start_watcher()
         start_announcer()
         start_clipboard_hotkey()
-        update_tray_state()
-        if config.is_first_start:
-            show_qr_window()
+        threading.Thread(target=maintenance_loop, daemon=True).start()
+        notify_outbox_changed()
+        if args.send:
+            send_paths_in_background([Path(p) for p in args.send])
+        winint.refresh_autostart(SCRIPT_PATH)
+        set_send_to_menu(config.get("send_to_menu", True))
 
-    tray_icon.run(setup=on_tray_ready)
+    tray_icon.run_detached(setup=on_tray_ready)
+    window.mainloop()
+    stop_services()
 
 
 if __name__ == "__main__":
     main()
+    logging.shutdown()
+    # Hintergrund-Threads von Tray oder Server dürfen den Prozess nicht am Leben
+    # halten: Er würde sonst unsichtbar weiter den Port belegen.
+    os._exit(0)

@@ -20,6 +20,9 @@ windows/config*.json
 windows/config*.bak
 windows/server-*.pem
 windows/outbox_texts.json
+windows/history.json
+windows/foto-sicherung.db
+windows/fenster.ico
 windows/wlan_bruecke.log
 .pytest_cache/
 windows/wlan_bruecke.log.*

@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  VERSION: 2.0.${{ github.run_number }}
+  VERSION: 2.1.${{ github.run_number }}
 
 jobs:
   android:
@@ -88,9 +88,12 @@ jobs:
 
       - name: Build exe
         run: |
+          "VERSION = `"$env:VERSION`"" | Set-Content windows/version.py
           python windows/make_icon.py icon.ico
           pyinstaller --noconfirm --onefile --windowed --name WLAN-Bruecke --icon icon.ico `
-            --collect-submodules zeroconf --collect-all pillow_heif windows/wlan_bruecke.py
+            --collect-submodules zeroconf --collect-all pillow_heif `
+            --collect-all customtkinter --collect-all tkinterdnd2 `
+            --hidden-import main_window windows/wlan_bruecke.py
 
       - name: Start exe and check that it answers
         run: ./windows/smoke_test.ps1 -Exe dist/WLAN-Bruecke.exe

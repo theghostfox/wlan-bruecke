@@ -7,6 +7,8 @@ echte config.json noch der echte Ordner "WLAN-Bruecke" berührt werden.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import io
 import json
@@ -102,6 +104,69 @@ def test_file_roundtrip_and_archive(server, client):
     assert len(list(server.config.outbox_sent_dir.iterdir())) == 1
 
 
+def names(server) -> dict[str, str]:
+    return {f"{i['folder']}/{i['name']}".lstrip("/"): i["id"] for i in server.outbox_manager.list_items()}
+
+
+def test_folders_keep_their_structure(server, client, tmp_path):
+    trip = tmp_path / "Urlaub 2026"
+    (trip / "Tag 1").mkdir(parents=True)
+    (trip / "Karte.pdf").write_bytes(b"karte")
+    (trip / "Tag 1" / "Bild (1).jpg").write_bytes(b"bild")
+    (trip / "Tag 1" / "Thumbs.db").write_bytes(b"muell")
+    assert server.add_paths_to_outbox([trip]) == 1
+    assert server.add_paths_to_outbox([trip]) == 1  # gleicher Name: nichts überschreiben
+
+    found = names(server)
+    assert set(found) == {
+        "Urlaub 2026/Karte.pdf", "Urlaub 2026/Tag 1/Bild (1).jpg",
+        "Urlaub 2026 (2)/Karte.pdf", "Urlaub 2026 (2)/Tag 1/Bild (1).jpg",
+    }
+    item = found["Urlaub 2026/Tag 1/Bild (1).jpg"]
+    assert client.get(f"/outbox/{item}", headers=AUTH).content == b"bild"
+    assert client.post(f"/outbox/{item}/ack", headers=AUTH).status_code == 200
+    assert (server.config.outbox_sent_dir / "Urlaub 2026/Tag 1/Bild (1).jpg").exists()
+
+    # Der Ordner bleibt erst noch, falls der Explorer weiter hineinkopiert.
+    folder = server.config.outbox_dir / "Urlaub 2026" / "Tag 1"
+    server.outbox_manager.remove_emptied_folders()
+    assert folder.exists()
+    server.outbox_manager.remove_emptied_folders(min_age_seconds=0)
+    assert not folder.exists() and folder.parent.exists()
+
+
+def test_outbox_cannot_swallow_itself(server):
+    (server.config.outbox_dir / "a.txt").write_text("x")
+    assert server.add_paths_to_outbox([server.config.base_dir, server.config.outbox_dir]) == 0
+    assert server.add_paths_to_outbox([server.config.outbox_dir / "a.txt"]) == 0
+    assert set(names(server)) == {"a.txt"}
+
+
+def test_archived_file_can_be_sent_again(server):
+    (server.config.outbox_dir / "a b.txt").write_text("x")
+    server.outbox_manager.ack_item(names(server)["a b.txt"])
+    assert names(server) == {}
+    assert server.add_paths_to_outbox([server.config.outbox_sent_dir / "a b.txt"]) == 1
+    assert set(names(server)) == {"a b.txt"}
+
+
+def test_removing_in_the_window_never_deletes(server):
+    server.config.set("archive_sent_outbox", False)
+    (server.config.outbox_dir / "einzig.txt").write_text("x")
+    server.outbox_manager.ack_item(names(server)["einzig.txt"], always_archive=True)
+    assert (server.config.outbox_sent_dir / "einzig.txt").exists()
+
+
+def test_leftovers_of_a_crash_are_removed(server):
+    outbox = server.config.outbox_dir
+    half = server.temporary_path(outbox)
+    half.mkdir()
+    (half / "x").write_text("x")
+    (outbox / ".eigene.tmp").write_text("behalten")
+    server.remove_leftovers()
+    assert [p.name for p in outbox.iterdir() if p.name.startswith(".")] == [".eigene.tmp"]
+
+
 # --- Upload -------------------------------------------------------------------
 
 def test_parallel_uploads_with_same_name_lose_nothing(server, client):
@@ -144,6 +209,115 @@ def test_windows_reserved_names_are_avoided(server, name):
     stem = server.sanitize_name(Path(name).stem)
     assert stem.split(".")[0].upper() not in {"CON", "NUL", "COM1"}
     assert not stem.endswith(".")
+
+
+@pytest.mark.parametrize("folder,expected", [
+    ("Urlaub 2026/Tag 1", "Urlaub 2026/Tag 1"),
+    ("../../Windows/./x", "Windows/x"),
+    ("C:\\\\böse/con/ende. ", "C_/böse/_con/ende"),
+])
+def test_uploaded_folder_stays_inside_the_inbox(server, client, folder, expected):
+    upload(client, "Mein Bild.txt", b"x", folder=folder)
+    assert (server.config.inbox_dir / expected / "Mein Bild.txt").read_bytes() == b"x"
+
+
+# --- Aufnahmedatum ------------------------------------------------------------
+
+TAKEN = datetime(2021, 7, 4, 12, 30, tzinfo=timezone.utc).timestamp()
+
+
+def dated_photo(offset: str | None = "+02:00") -> bytes:
+    exif = Image.Exif()
+    details = exif.get_ifd(0x8769)
+    details[0x9003] = "2021:07:04 14:30:00"
+    if offset:
+        details[0x9011] = offset
+    buf = io.BytesIO()
+    Image.new("RGB", (60, 40), "red").save(buf, "JPEG", exif=exif)
+    return buf.getvalue()
+
+
+def file_date(server, name: str) -> float:
+    return (server.config.inbox_dir / name).stat().st_mtime
+
+
+def test_capture_date_survives_stripping(server, client):
+    upload(client, "a.jpg", dated_photo(), strip_exif="true", taken_at="1000000000000")
+    assert file_date(server, "a.jpg") == TAKEN
+    assert b"2021:07:04" not in (server.config.inbox_dir / "a.jpg").read_bytes()
+
+
+def test_capture_date_without_time_zone_is_local_time(server, client):
+    upload(client, "a.jpg", dated_photo(offset=None), strip_exif="true")
+    assert datetime.fromtimestamp(file_date(server, "a.jpg")) == datetime(2021, 7, 4, 14, 30)
+
+
+def test_date_reported_by_the_phone_is_the_fallback(server, client):
+    upload(client, "a.pdf", b"x", taken_at=str(int(TAKEN * 1000)))
+    assert file_date(server, "a.pdf") == TAKEN
+    upload(client, "b.pdf", b"x", taken_at="5")  # unplausibel: heutiges Datum
+    assert abs(file_date(server, "b.pdf") - time.time()) < 60
+
+
+def test_video_date(server, client):
+    mvhd = b"\0" * 4 + int(TAKEN + 2_082_844_800).to_bytes(4, "big") + b"\0" * 12
+    upload(client, "v.mp4", box(b"ftyp", b"isom") + box(b"moov", box(b"mvhd", mvhd)))
+    assert file_date(server, "v.mp4") == TAKEN
+
+
+# --- Foto-Sicherung -----------------------------------------------------------
+
+def backup(client, name: str, data: bytes, **form):
+    sha = hashlib.sha256(data).hexdigest()
+    return client.post(
+        "/upload", headers=AUTH, files={"file": (name, data)},
+        data={"kind": "backup", "device": "Pixel 8", "sha256": sha, **form},
+    )
+
+
+def missing(client, *files: bytes) -> tuple[str, int]:
+    r = client.post("/backup/check", headers=AUTH, json={
+        "device": "Pixel 8", "hashes": [hashlib.sha256(f).hexdigest() for f in files],
+    }).json()
+    return r["backup_id"], len(r["missing"])
+
+
+def test_backup_keeps_originals_sorted_by_month_without_duplicates(server, client):
+    data = dated_photo()
+    assert missing(client, data)[1] == 1
+    for _ in range(2):
+        assert backup(client, "PXL 1.jpg", data).status_code == 200
+    month = server.config.backup_dir / "Pixel 8" / "2021-07"
+    assert [p.name for p in month.iterdir()] == ["PXL 1.jpg"]
+    assert (month / "PXL 1.jpg").read_bytes() == data  # unverändert, trotz strip_exif
+    assert (month / "PXL 1.jpg").stat().st_mtime == TAKEN
+    assert missing(client, data)[1] == 0
+
+
+def test_photo_deleted_on_pc_only_returns_on_request(server, client):
+    data = dated_photo()
+    backup(client, "a.jpg", data)
+    first_id, _ = missing(client, data)
+    (server.config.backup_dir / "Pixel 8" / "2021-07" / "a.jpg").unlink()
+    assert missing(client, data) == (first_id, 0)
+    assert server.backup_store.forget_deleted() == 1
+    second_id, count = missing(client, data)
+    assert count == 1 and second_id != first_id
+
+
+def test_damaged_backup_upload_is_refused(server, client):
+    r = backup(client, "a.jpg", b"kaputt", sha256="0" * 64)
+    assert r.status_code == 500
+    assert not server.config.backup_dir.exists() or not list(server.config.backup_dir.rglob("*.jpg"))
+
+
+def test_history_groups_backups(server, client):
+    upload(client, "a.txt", b"x")
+    for i in range(5):
+        backup(client, f"{i}.jpg", bytes([i]) * 10)
+    entries = server.history.entries()
+    assert [(e["kind"], e["count"]) for e in entries] == [("backup", 5), ("file", 1)]
+    assert server.History(server.HISTORY_PATH).entries() == entries
 
 
 # --- Bilder -------------------------------------------------------------------
@@ -332,7 +506,6 @@ def free_port() -> int:
 
 def test_https_certificate_matches_the_pairing_link(server):
     import base64
-    import hashlib
     import ssl
     from urllib.parse import parse_qs, urlparse
 
@@ -364,7 +537,6 @@ def test_identity_survives_restart(tmp_path):
 def test_new_token_locks_out_old_phones(server, client, monkeypatch):
     from starlette.websockets import WebSocketDisconnect
 
-    monkeypatch.setattr(server, "show_qr_window", lambda: None)
     monkeypatch.setattr(winint, "ask_yes_no", lambda *a: True)
     with client.websocket_connect(f"/events?token={TOKEN}") as ws:
         assert ws.receive_json()["event"] == "connected"
@@ -383,6 +555,71 @@ def test_hotkey_parsing(combo, expected):
 def test_invalid_hotkeys(combo):
     with pytest.raises(ValueError):
         winint.parse_hotkey(combo)
+
+
+# --- Zweiter Programmstart ----------------------------------------------------
+
+@pytest.fixture
+def running(server, monkeypatch):
+    """Eine laufende Instanz mit echtem HTTPS-Port."""
+    port = free_port()
+    server.config.data.update(host="127.0.0.1", port=port)
+    server.start_server_thread()
+    for _ in range(50):
+        if server.local_request("/ping"):
+            break
+        time.sleep(0.1)
+    yield server
+    server.uvicorn_server.should_exit = True
+
+
+def wait_for(condition, seconds=5):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_second_start_hands_files_over(running, tmp_path):
+    file = tmp_path / "Bericht 1.txt"
+    file.write_text("x")
+    assert running.hand_over_to_running_instance([str(file)], background=False)
+    assert wait_for(lambda: "Bericht 1.txt" in names(running))
+
+
+def test_second_start_shows_the_window(running, monkeypatch):
+    shown = []
+    monkeypatch.setattr(running, "show_window", lambda *a: shown.append(1))
+    assert running.hand_over_to_running_instance([], background=True)
+    assert not shown  # Autostart soll nichts aufpoppen lassen
+    assert running.hand_over_to_running_instance([], background=False)
+    assert shown
+
+
+def test_no_running_instance(server):
+    server.config.data.update(port=free_port())
+    assert not server.hand_over_to_running_instance([], background=False)
+
+
+def test_other_version_is_replaced_only_after_asking(running, monkeypatch):
+    stopped = []
+    monkeypatch.setattr(running, "VERSION", "neu")
+    monkeypatch.setattr(running, "local_request", lambda *a: {"version": "2.0"})
+    monkeypatch.setattr(winint, "find_running_instance", lambda port: object())
+    monkeypatch.setattr(winint, "stop_process", lambda p: stopped.append(p) or True)
+    monkeypatch.setattr(winint, "ask_yes_no", lambda *a: False)
+    assert running.hand_over_to_running_instance([], background=False)
+    assert not stopped
+    monkeypatch.setattr(winint, "ask_yes_no", lambda *a: True)
+    assert not running.hand_over_to_running_instance([], background=False)
+    assert stopped
+
+
+def test_phones_cannot_control_the_pc(server, client):
+    r = client.post("/control", headers=AUTH, json={"action": "send", "paths": ["/etc/passwd"]})
+    assert r.status_code == 403
 
 
 # --- Nur unter Windows --------------------------------------------------------
@@ -414,3 +651,48 @@ def test_hotkey_fires_and_conflicts_are_reported():
     for key in reversed(keys):
         ctypes.windll.user32.keybd_event(key, 0, 2, 0)
     assert fired.wait(5)
+
+
+@windows_only
+def test_send_to_shortcut(tmp_path, monkeypatch):
+    monkeypatch.setattr(winint, "SEND_TO_NAME", "Test Brücke's.lnk")
+    winint.set_send_to(True, tmp_path / "wlan_bruecke.py")
+    assert winint.send_to_shortcut().exists()
+    winint.set_send_to(False, tmp_path / "wlan_bruecke.py")
+    assert not winint.send_to_shortcut().exists()
+
+
+@windows_only
+def test_autostart_follows_a_new_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(winint, "RUN_VALUE", "WLAN-Bruecke-Test")
+    winint.refresh_autostart(tmp_path / "neu.py")
+    assert not winint.is_autostart_enabled()  # nie ungefragt einschalten
+    winint.set_autostart(True, tmp_path / "alt.py")
+    winint.refresh_autostart(tmp_path / "neu.py")
+    assert "neu.py" in winint._autostart_value()
+    winint.set_autostart(False, tmp_path / "neu.py")
+
+
+@windows_only
+def test_unfinished_copies_are_not_offered(server):
+    path = server.config.outbox_dir / "gross.bin"
+    with path.open("wb") as f:
+        f.write(b"halb")
+        f.flush()
+        assert names(server) == {}
+    assert set(names(server)) == {"gross.bin"}
+    with path.open("rb"):  # nur lesen stört nicht
+        assert set(names(server)) == {"gross.bin"}
+
+
+@windows_only
+def test_creation_date_is_set_too(tmp_path):
+    path = tmp_path / "a.jpg"
+    path.write_bytes(b"x")
+    winint.set_file_date(path, TAKEN)
+    assert abs(path.stat().st_ctime - TAKEN) < 1 and path.stat().st_mtime == TAKEN
+
+
+@windows_only
+def test_running_instance_is_found_by_port(server):
+    assert winint.find_running_instance(free_port()) is None

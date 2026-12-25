@@ -57,6 +57,17 @@ def strip_video(path: Path) -> None:
 
 def _metadata_boxes(f: BinaryIO, pos: int, end: int) -> Iterator[tuple[int, int, int]]:
     """Liefert (Position, Kopflänge, Gesamtlänge) aller Metadaten-Boxen."""
+    for kind, start, header, size in iter_boxes(f, pos, end):
+        if kind in METADATA_BOXES:
+            yield start, header, size
+        elif kind in CONTAINER_BOXES:
+            yield from _metadata_boxes(f, start + header, start + size)
+
+
+def iter_boxes(
+    f: BinaryIO, pos: int, end: int
+) -> Iterator[tuple[bytes, int, int, int]]:
+    """Liefert (Art, Position, Kopflänge, Gesamtlänge) der Boxen einer Ebene."""
     while pos + 8 <= end:
         f.seek(pos)
         size = int.from_bytes(f.read(4), "big")
@@ -69,8 +80,5 @@ def _metadata_boxes(f: BinaryIO, pos: int, end: int) -> Iterator[tuple[int, int,
             size = end - pos
         if size < header or pos + size > end:
             raise ValueError("Beschädigte oder unbekannte Videodatei")
-        if kind in METADATA_BOXES:
-            yield pos, header, size
-        elif kind in CONTAINER_BOXES:
-            yield from _metadata_boxes(f, pos + header, pos + size)
+        yield kind, pos, header, size
         pos += size
