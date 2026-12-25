@@ -22,6 +22,7 @@ import org.json.JSONObject
 class EventConnection(
     private val client: BridgeClient,
     private val scope: CoroutineScope,
+    private val deviceName: String,
     private val firstRetryMs: Long,
     private val maxRetryMs: Long,
     private val relocate: suspend (PairingData) -> PairingData? = { null },
@@ -54,7 +55,7 @@ class EventConnection(
     }
 
     private fun connect(target: PairingData) {
-        socket = client.openEventSocket(target, Listener())
+        socket = client.openEventSocket(target, deviceName, Listener())
     }
 
     @Synchronized

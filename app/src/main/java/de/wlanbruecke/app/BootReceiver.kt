@@ -11,7 +11,7 @@ class BootReceiver : BroadcastReceiver() {
             intent.action != Intent.ACTION_MY_PACKAGE_REPLACED
         ) return
         val config = BridgeConfig(context)
-        if (config.backgroundServiceEnabled && config.isPaired) {
+        if (config.needsService) {
             // Verweigert Android den Start, holt ihn das nächste Öffnen der App nach.
             runCatching { BridgeBackgroundService.start(context) }
         }

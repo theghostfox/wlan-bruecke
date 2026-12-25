@@ -349,7 +349,7 @@ class MainWindow(ctk.CTk, TkinterDnD.DnDWrapper):
         title = entry["title"]
         if entry["kind"] == "backup":
             n = entry["count"]
-            title = f"Foto-Sicherung: {n} {'Aufnahme' if n == 1 else 'Aufnahmen'}"
+            title = "1 Aufnahme gesichert" if n == 1 else f"{n} Aufnahmen gesichert"
             detail += f" · {entry['device']}"
         elif entry["kind"] == "text":
             detail += " · Text"

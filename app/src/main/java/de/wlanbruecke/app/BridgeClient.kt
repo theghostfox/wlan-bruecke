@@ -16,6 +16,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.BufferedSink
 import okio.source
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.io.InputStream
@@ -36,8 +37,12 @@ data class OutboxItem(
     val mime: String,
     val size: Long,
     val createdAt: String,
-    val text: String?
-)
+    val text: String?,
+    val folder: String = ""
+) {
+    /** Unterscheidet auch eine neue Datei, die denselben Namen wie eine frühere trägt. */
+    val version: String get() = "$id|$size|$createdAt"
+}
 
 data class UploadResult(
     val filename: String,
@@ -45,7 +50,23 @@ data class UploadResult(
 )
 
 /** Eine zum Hochladen ausgewählte Datei; size ist -1, wenn die Quell-App sie nicht kennt. */
-data class LocalFile(val uri: Uri, val name: String, val size: Long)
+data class LocalFile(
+    val uri: Uri,
+    val name: String,
+    val size: Long,
+    val folder: String = "",
+    val takenAtMs: Long = 0
+)
+
+/** Begleitangaben eines Uploads. Mit backupSha256 landet er in der Foto-Sicherung. */
+data class UploadFields(
+    val session: String = "",
+    val uploadId: String,
+    val device: String = "",
+    val backupSha256: String = ""
+)
+
+data class BackupCheck(val backupId: String, val missing: Set<String>)
 
 class BridgeException(message: String, val retryable: Boolean) : IOException(message)
 
@@ -63,27 +84,32 @@ class BridgeClient {
     fun describe(context: Context, uri: Uri): LocalFile {
         var name: String? = null
         var size = 0L
+        var takenAtMs = 0L
         runCatching {
-            context.contentResolver.query(
-                uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-                null,
-                null,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameIdx >= 0) name = cursor.getString(nameIdx)
-                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+            // Ohne Spaltenliste, weil manche Apps bei einer unbekannten Spalte abbrechen.
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use
+                fun long(column: String): Long {
+                    val index = cursor.getColumnIndex(column)
+                    return if (index >= 0 && !cursor.isNull(index)) cursor.getLong(index) else 0L
                 }
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIndex >= 0) name = cursor.getString(nameIndex)
+                size = long(OpenableColumns.SIZE)
+                takenAtMs = long("datetaken") // Fotos und Videos
+                    .takeIf { it > 0 } ?: long("last_modified") // Dokumente
+                    .takeIf { it > 0 } ?: (long("date_modified") * 1000)
             }
         }
-        val fileName = name?.takeIf { it.isNotBlank() }
-            ?: uri.lastPathSegment?.substringAfterLast('/')
-            ?: "upload_${System.currentTimeMillis()}.bin"
-        // Manche Apps melden 0 statt "unbekannt"; OkHttp bräche den Upload dann ab.
-        return LocalFile(uri, fileName, if (size > 0) size else -1L)
+        return LocalFile(
+            uri = uri,
+            name = name?.takeIf { it.isNotBlank() }
+                ?: uri.lastPathSegment?.substringAfterLast('/')
+                ?: "upload_${System.currentTimeMillis()}.bin",
+            // Manche Apps melden 0 statt "unbekannt"; OkHttp bräche den Upload dann ab.
+            size = if (size > 0) size else -1L,
+            takenAtMs = takenAtMs
+        )
     }
 
     /** onProgress erhält die bisher gesendeten Bytes. */
@@ -91,9 +117,8 @@ class BridgeClient {
         context: Context,
         pc: PairingData,
         file: LocalFile,
-        session: String,
-        uploadId: String,
-        onProgress: (Long) -> Unit
+        fields: UploadFields,
+        onProgress: (Long) -> Unit = {}
     ): Result<UploadResult> {
         val resolver = context.contentResolver
         val mime = runCatching { resolver.getType(file.uri) }.getOrNull() ?: "application/octet-stream"
@@ -125,11 +150,20 @@ class BridgeClient {
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("file", file.name, streamingBody)
-            .addFormDataPart("session", session.trim())
-            .addFormDataPart("upload_id", uploadId)
+            .addFormDataPart("session", fields.session.trim())
+            .addFormDataPart("upload_id", fields.uploadId)
+            .addFormDataPart("folder", file.folder)
+            .addFormDataPart("taken_at", file.takenAtMs.toString())
+            .apply {
+                if (fields.backupSha256.isNotEmpty()) {
+                    addFormDataPart("kind", "backup")
+                    addFormDataPart("device", fields.device)
+                    addFormDataPart("sha256", fields.backupSha256)
+                }
+            }
             .build()
 
-        return send(pc, "/upload", "Upload fehlgeschlagen", body, tag = UPLOAD_TAG) { resp ->
+        return send(pc, "/upload", "Upload fehlgeschlagen", body, if (fields.backupSha256.isEmpty()) TAG_UPLOAD else TAG_BACKUP) { resp ->
             val json = resp.json()
             UploadResult(
                 filename = json.optString("filename", file.name),
@@ -160,7 +194,8 @@ class BridgeClient {
                     mime = obj.optString("mime", "application/octet-stream"),
                     size = obj.optLong("size", 0L),
                     createdAt = obj.optString("created_at", ""),
-                    text = if (obj.isNull("text")) null else obj.getString("text")
+                    text = if (obj.isNull("text")) null else obj.getString("text"),
+                    folder = obj.optString("folder", "")
                 )
             }
         }
@@ -168,9 +203,10 @@ class BridgeClient {
     fun <T> downloadOutboxStream(
         pc: PairingData,
         itemId: String,
+        tag: String,
         consumer: (InputStream) -> T
     ): Result<T> =
-        send(pc, "/outbox/${encode(itemId)}", "Download fehlgeschlagen") { resp ->
+        send(pc, "/outbox/${encode(itemId)}", "Download fehlgeschlagen", tag = tag) { resp ->
             val body = resp.body ?: throw IOException("Leere Antwort vom Server")
             body.byteStream().use(consumer)
         }
@@ -178,15 +214,28 @@ class BridgeClient {
     fun ackOutbox(pc: PairingData, itemId: String): Result<Unit> =
         send(pc, "/outbox/${encode(itemId)}/ack", "Ack fehlgeschlagen", "".toRequestBody()) {}
 
-    fun openEventSocket(pc: PairingData, listener: WebSocketListener): WebSocket {
+    /** Fragt den PC, welche dieser Fotos (als SHA-256) er noch nicht hat. */
+    fun checkBackup(pc: PairingData, device: String, hashes: List<String>): Result<BackupCheck> {
+        val body = JSONObject().put("device", device).put("hashes", JSONArray(hashes)).toBody()
+        return send(pc, "/backup/check", "Abgleich fehlgeschlagen", body, TAG_BACKUP) { resp ->
+            val json = resp.json()
+            val missing = json.getJSONArray("missing")
+            BackupCheck(
+                backupId = json.getString("backup_id"),
+                missing = List(missing.length()) { missing.getString(it) }.toSet()
+            )
+        }
+    }
+
+    fun openEventSocket(pc: PairingData, device: String, listener: WebSocketListener): WebSocket {
         // OkHttp macht aus http(s):// beim Verbindungsaufbau selbst ws(s)://.
-        val req = Request.Builder().url("${pc.baseUrl}/events?token=${encode(pc.token)}").build()
+        val req = Request.Builder().url("${pc.baseUrl}/events?token=${encode(pc.token)}&device=${encode(device)}").build()
         return httpFor(pc).newWebSocket(req, listener)
     }
 
-    /** Bricht laufende Uploads ab, andere Anfragen laufen weiter. */
-    fun cancelUploads() {
-        http.dispatcher.runningCalls().filter { it.request().tag() == UPLOAD_TAG }.forEach { it.cancel() }
+    /** Bricht laufende Anfragen einer Art ab, alle anderen laufen weiter. */
+    fun cancelCalls(tag: String) {
+        http.dispatcher.runningCalls().filter { it.request().tag() == tag }.forEach { it.cancel() }
     }
 
     /** Sendet eine Anfrage mit Token: GET ohne body, sonst POST. */
@@ -211,7 +260,10 @@ class BridgeClient {
                     resp.code == 401 ->
                         throw BridgeException("Token abgelehnt, bitte QR-Code neu scannen", retryable = false)
                     !resp.isSuccessful ->
-                        throw BridgeException("$errorPrefix (HTTP ${resp.code})", retryable = resp.code >= 500)
+                        throw BridgeException(
+                            "$errorPrefix: ${resp.detail() ?: "HTTP ${resp.code}"}",
+                            retryable = resp.code >= 500
+                        )
                 }
                 read(resp)
             }
@@ -224,6 +276,10 @@ class BridgeClient {
         if (pc.fingerprint.isEmpty()) http
         else pinned.getOrPut(pc.fingerprint) { http.pinnedTo(pc.fingerprint) }
 
+    /** Klartext-Begründung des PCs, etwa "Festplatte am PC ist voll". */
+    private fun Response.detail(): String? =
+        runCatching { json().optString("detail").ifBlank { null } }.getOrNull()
+
     private fun Response.json() = JSONObject(body?.string() ?: "{}")
 
     private fun JSONObject.toBody() = toString().toRequestBody(jsonMediaType)
@@ -231,7 +287,9 @@ class BridgeClient {
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
     companion object {
-        private const val UPLOAD_TAG = "upload"
+        const val TAG_UPLOAD = "upload"
+        const val TAG_DOWNLOAD = "download"
+        const val TAG_BACKUP = "backup"
         private const val CHUNK_BYTES = 64 * 1024L
         private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 

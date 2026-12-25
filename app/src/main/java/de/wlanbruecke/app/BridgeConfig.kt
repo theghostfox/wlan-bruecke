@@ -1,6 +1,8 @@
 package de.wlanbruecke.app
 
 import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** fingerprint ist leer, wenn der PC mit "https": false läuft. */
@@ -10,7 +12,7 @@ data class PairingData(
     val fingerprint: String = ""
 )
 
-class BridgeConfig(context: Context) {
+class BridgeConfig(private val context: Context) {
     private val prefs = context.getSharedPreferences("wlan_bruecke_prefs", Context.MODE_PRIVATE)
 
     val baseUrl: String
@@ -27,6 +29,66 @@ class BridgeConfig(context: Context) {
     var backgroundServiceEnabled: Boolean
         get() = prefs.getBoolean(KEY_BG_SERVICE, false)
         set(value) = prefs.edit().putBoolean(KEY_BG_SERVICE, value).apply()
+
+    /** Dateien vom PC ohne Antippen speichern. */
+    var autoSave: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_SAVE, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_SAVE, value).apply()
+
+    /** Name dieses Handys am PC. Bleibt fest, denn der Sicherungsordner heißt danach. */
+    val deviceName: String
+        get() = prefs.getString(KEY_DEVICE_NAME, null) ?: readDeviceName().also {
+            prefs.edit().putString(KEY_DEVICE_NAME, it).apply()
+        }
+
+    private fun readDeviceName(): String =
+        Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
+            ?.trim()?.take(40)?.ifBlank { null } ?: Build.MODEL
+
+    // --- Foto-Sicherung ---
+
+    var backupEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BACKUP, false)
+        set(value) = prefs.edit().putBoolean(KEY_BACKUP, value).apply()
+
+    var backupVideos: Boolean
+        get() = prefs.getBoolean(KEY_BACKUP_VIDEOS, true)
+        set(value) = prefs.edit().putBoolean(KEY_BACKUP_VIDEOS, value).apply()
+
+    /** Auch Screenshots, WhatsApp-Bilder usw., nicht nur die Kamera. */
+    var backupAllAlbums: Boolean
+        get() = prefs.getBoolean(KEY_BACKUP_ALL_ALBUMS, false)
+        set(value) = prefs.edit().putBoolean(KEY_BACKUP_ALL_ALBUMS, value).apply()
+
+    /** Unix-Zeit in Sekunden; nur später hinzugekommene Aufnahmen. 0 heißt: alle. */
+    var backupSince: Long
+        get() = prefs.getLong(KEY_BACKUP_SINCE, 0)
+        set(value) = prefs.edit().putLong(KEY_BACKUP_SINCE, value).apply()
+
+    /** Kennung der Sicherung am PC, zu der die Merkliste auf dem Handy gehört. */
+    var backupId: String
+        get() = prefs.getString(KEY_BACKUP_ID, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_BACKUP_ID, value).apply()
+
+    var lastBackupAt: Long
+        get() = prefs.getLong(KEY_LAST_BACKUP, 0)
+        set(value) = prefs.edit().putLong(KEY_LAST_BACKUP, value).apply()
+
+    /** Ob der Hintergrunddienst gebraucht wird, egal wofür. */
+    val needsService: Boolean
+        get() = isPaired && (backgroundServiceEnabled || backupEnabled)
+
+    // --- Schon gespeicherte Dateien ---
+
+    fun wasSaved(version: String): Boolean = version in savedVersions()
+
+    fun rememberSaved(version: String) {
+        val versions = (savedVersions() - version + version).takeLast(MAX_SAVED)
+        prefs.edit().putString(KEY_SAVED, versions.joinToString("\n")).apply()
+    }
+
+    private fun savedVersions(): List<String> =
+        prefs.getString(KEY_SAVED, "").orEmpty().split("\n").filter { it.isNotEmpty() }
 
     var askedForNotifications: Boolean
         get() = prefs.getBoolean(KEY_ASKED_NOTIFICATIONS, false)
@@ -62,6 +124,7 @@ class BridgeConfig(context: Context) {
             .remove(KEY_TOKEN)
             .remove(KEY_FINGERPRINT)
             .putBoolean(KEY_BG_SERVICE, false)
+            .putBoolean(KEY_BACKUP, false)
             .apply()
     }
 
@@ -73,6 +136,17 @@ class BridgeConfig(context: Context) {
         private const val KEY_LAST_SESSION = "last_session"
         private const val KEY_AUTO_ACK = "auto_ack"
         private const val KEY_BG_SERVICE = "bg_service_enabled"
+
+        private const val KEY_AUTO_SAVE = "auto_save"
+        private const val KEY_SAVED = "saved_versions"
+        private const val KEY_DEVICE_NAME = "device_name"
+        private const val KEY_BACKUP = "backup_enabled"
+        private const val KEY_BACKUP_VIDEOS = "backup_videos"
+        private const val KEY_BACKUP_ALL_ALBUMS = "backup_all_albums"
+        private const val KEY_BACKUP_SINCE = "backup_since"
+        private const val KEY_BACKUP_ID = "backup_id"
+        private const val KEY_LAST_BACKUP = "last_backup"
+        private const val MAX_SAVED = 500
 
         private const val DEFAULT_PORT = 8765
 

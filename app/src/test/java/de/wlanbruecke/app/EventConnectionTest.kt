@@ -27,6 +27,7 @@ class EventConnectionTest {
 
     private val connection = EventConnection(
         client = BridgeClient(),
+        deviceName = "Test-Handy",
         scope = scope,
         firstRetryMs = 100,
         maxRetryMs = 400,

@@ -8,19 +8,24 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
+import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,19 +42,45 @@ class BridgeBackgroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val finder by lazy { PcFinder(this, config, client) }
-    private val connection = EventConnection(
-        client = client,
-        scope = serviceScope,
-        firstRetryMs = 15_000,
-        maxRetryMs = 120_000,
-        relocate = { finder.relocate(it) },
-        onConnected = {
-            updateStatusNotification("Verbunden · warte auf PC-Dateien")
-            checkOutboxAndNotify()
-        },
-        onOutboxUpdated = { checkOutboxAndNotify() },
-        onDisconnected = { updateStatusNotification("PC nicht erreichbar · neuer Versuch…") }
-    )
+    private val connection by lazy {
+        EventConnection(
+            client = client,
+            scope = serviceScope,
+            deviceName = config.deviceName,
+            firstRetryMs = 15_000,
+            maxRetryMs = 120_000,
+            relocate = { finder.relocate(it) },
+            onConnected = {
+                connected = true
+                updateStatusNotification("Mit dem PC verbunden")
+                checkOutboxAndNotify()
+                requestBackup()
+            },
+            onOutboxUpdated = { checkOutboxAndNotify() },
+            onDisconnected = {
+                connected = false
+                updateStatusNotification("PC nicht erreichbar · neuer Versuch…")
+            }
+        )
+    }
+
+    @Volatile
+    private var connected = false
+
+    // CONFLATED: Während einer Sicherung reicht es, sich "danach noch einmal" zu merken.
+    private val backupRequests = Channel<Unit>(Channel.CONFLATED)
+    private val backup by lazy { PhotoBackup(applicationContext, config, client) }
+    private var newPhotoJob: Job? = null
+    private val photoObserver = object : ContentObserver(null) {
+        override fun onChange(selfChange: Boolean) {
+            // Abwarten: Serienbilder und Videos sind nicht sofort fertig geschrieben.
+            newPhotoJob?.cancel()
+            newPhotoJob = serviceScope.launch {
+                delay(NEW_PHOTO_DELAY_MS)
+                requestBackup()
+            }
+        }
+    }
 
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -66,11 +97,27 @@ class BridgeBackgroundService : Service() {
         notificationManager = getSystemService(NotificationManager::class.java)
         connectivityManager = getSystemService(ConnectivityManager::class.java)
         createNotificationChannels()
+        serviceScope.launch {
+            for (request in backupRequests) {
+                val pc = config.pairing
+                if (config.backupEnabled && pc != null) backup.run(pc)
+            }
+        }
+        for (uri in listOf(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        )) contentResolver.registerContentObserver(uri, true, photoObserver)
+    }
+
+    /** Sichert neue Aufnahmen, sobald der PC verbunden ist. */
+    private fun requestBackup() {
+        if (config.backupEnabled && connected) backupRequests.trySend(Unit)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             config.backgroundServiceEnabled = false
+            config.backupEnabled = false
             stopSelf()
             return START_NOT_STICKY
         }
@@ -85,8 +132,7 @@ class BridgeBackgroundService : Service() {
         }
 
         val pc = config.pairing
-        if (pc == null) {
-            config.backgroundServiceEnabled = false
+        if (pc == null || !config.needsService) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -97,6 +143,8 @@ class BridgeBackgroundService : Service() {
         } else if (wifiNetworks.isNotEmpty()) {
             connection.start(pc)
         }
+        // Vom Nutzer angestoßen: auch versuchen, wenn gerade keine Verbindung steht.
+        if (intent?.action == ACTION_BACKUP_NOW) backupRequests.trySend(Unit)
         return START_STICKY
     }
 
@@ -104,9 +152,11 @@ class BridgeBackgroundService : Service() {
 
     override fun onDestroy() {
         _isRunning.value = false
+        contentResolver.unregisterContentObserver(photoObserver)
         unregisterWifiCallback()
         connection.stop()
         serviceScope.cancel()
+        client.cancelCalls(BridgeClient.TAG_BACKUP)
         super.onDestroy()
     }
 
@@ -197,6 +247,7 @@ class BridgeBackgroundService : Service() {
                 wifiNetworks -= network
                 if (wifiNetworks.isEmpty()) {
                     connection.stop()
+                    connected = false
                     updateStatusNotification("Warte auf WLAN…")
                 }
             }
@@ -214,11 +265,12 @@ class BridgeBackgroundService : Service() {
 
     private fun checkOutboxAndNotify() {
         val pc = config.pairing ?: return
+        if (!config.backgroundServiceEnabled) return // läuft nur für die Foto-Sicherung
 
         serviceScope.launch {
             client.fetchOutbox(pc).onSuccess { items ->
                 val newItems = synchronized(knownItemIds) {
-                    val fresh = items.filter { it.id !in knownItemIds }
+                    val fresh = items.filter { it.id !in knownItemIds }.toMutableList()
                     knownItemIds.clear()
                     items.mapTo(knownItemIds) { it.id }
                     fresh
@@ -231,7 +283,15 @@ class BridgeBackgroundService : Service() {
                 }
                 updateStatusNotification(statusLine)
 
-                if (newItems.isNotEmpty() && !isAppInForeground) {
+                if (isAppInForeground) return@onSuccess // dort kümmert sich die App darum
+
+                val saveNow = config.autoSave && MediaSaver.canSave(this@BridgeBackgroundService)
+                if (saveNow) {
+                    Downloads.enqueue(this@BridgeBackgroundService, items, automatic = true)
+                    // Dateien melden sich, wenn sie gespeichert sind; hier nur noch Texte.
+                    newItems.removeAll { it.kind != "text" }
+                }
+                if (newItems.isNotEmpty()) {
                     showIncomingNotification(newItems, items.size)
                 }
             }
@@ -285,6 +345,8 @@ class BridgeBackgroundService : Service() {
     companion object {
         const val EXTRA_OPEN_TAB = "open_tab"
         private const val ACTION_START = "de.wlanbruecke.app.action.START_BG"
+        private const val ACTION_BACKUP_NOW = "de.wlanbruecke.app.action.BACKUP_NOW"
+        private const val NEW_PHOTO_DELAY_MS = 20_000L
         private const val ACTION_STOP = "de.wlanbruecke.app.action.STOP_BG"
 
         private const val CHANNEL_SERVICE = "bridge_service_channel"
@@ -303,6 +365,14 @@ class BridgeBackgroundService : Service() {
                 action = ACTION_START
             }
             ContextCompat.startForegroundService(context, intent)
+        }
+
+        /** Startet die Foto-Sicherung sofort, auch ohne neue Aufnahme. */
+        fun backupNow(context: Context) {
+            ContextCompat.startForegroundService(
+                context,
+                Intent(context, BridgeBackgroundService::class.java).setAction(ACTION_BACKUP_NOW)
+            )
         }
 
         fun stop(context: Context) {

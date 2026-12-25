@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DoneAll
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -174,7 +175,7 @@ class MainActivity : ComponentActivity() {
         }
 
         val targetTab = intent.getIntExtra(BridgeBackgroundService.EXTRA_OPEN_TAB, -1)
-        if (targetTab in 0..1) {
+        if (targetTab in 0..2) {
             viewModel.requestTab(targetTab)
         }
     }
@@ -223,15 +224,12 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
     }
 
     /** Bis Android 9 braucht das Speichern in Bilder/Downloads eine Freigabe. */
-    fun withStoragePermission(download: () -> Unit) {
-        val permission = Manifest.permission.WRITE_EXTERNAL_STORAGE
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
-            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
-        ) {
-            download()
+    fun withStoragePermission(action: () -> Unit) {
+        if (MediaSaver.canSave(context)) {
+            action()
         } else {
-            pendingDownload = download
-            storagePermissionLauncher.launch(permission)
+            pendingDownload = action
+            storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
     }
 
@@ -289,6 +287,12 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
         ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
         if (uris.isNotEmpty()) viewModel.uploadUris(uris)
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { tree ->
+        if (tree != null) viewModel.uploadFolder(tree)
     }
 
     Scaffold(
@@ -352,7 +356,11 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
                 .imePadding()
         ) {
             state.uploadProgress?.let { prog ->
-                UploadProgressCard(prog, onCancel = { viewModel.cancelUpload() })
+                TransferProgressCard("Sende", prog, onCancel = { viewModel.cancelUpload() })
+            }
+
+            state.downloadProgress?.let { prog ->
+                TransferProgressCard("Empfange", prog, onCancel = { viewModel.cancelDownload() })
             }
 
             state.errorMessage?.let { msg ->
@@ -381,7 +389,7 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
                     Tab(
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 },
-                        text = { Text("An PC senden") }
+                        text = { Text("An PC") }
                     )
                     Tab(
                         selected = selectedTab == 1,
@@ -398,6 +406,11 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
                             }
                         }
                     )
+                    Tab(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        text = { Text("Sicherung") }
+                    )
                 }
 
                 if (selectedTab == 0) {
@@ -410,15 +423,36 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
                             )
                         },
                         onPickFiles = { filePicker.launch(arrayOf("*/*")) },
+                        onPickFolder = { folderPicker.launch(null) },
                         onSendText = { viewModel.sendText(it) },
                         readClipboard = { readFromClipboard(context) }
+                    )
+                } else if (selectedTab == 2) {
+                    BackupTab(
+                        settings = state.backup,
+                        state = state.backupState,
+                        pending = state.backupPending,
+                        deviceName = state.deviceName,
+                        onEnabledChange = { viewModel.setBackupEnabled(it) },
+                        onVideosChange = { viewModel.setBackupVideos(it) },
+                        onAllAlbumsChange = { viewModel.setBackupAllAlbums(it) },
+                        onOnlyNewChange = { viewModel.setBackupOnlyNew(it) },
+                        onBackupNow = { viewModel.backupNow() }
                     )
                 } else {
                     OutboxTab(
                         items = state.outboxItems,
                         busyIds = state.busyItemIds,
+                        autoSave = state.autoSave,
                         autoAck = state.autoAck,
                         backgroundServiceEnabled = state.backgroundServiceEnabled,
+                        onToggleAutoSave = { enabled ->
+                            if (enabled) {
+                                withStoragePermission { viewModel.setAutoSave(true) }
+                            } else {
+                                viewModel.setAutoSave(false)
+                            }
+                        },
                         onToggleAutoAck = { viewModel.toggleAutoAck(it) },
                         onToggleBackgroundService = { onToggleBackgroundService(it) },
                         onDownloadAll = { withStoragePermission { viewModel.downloadAllFiles() } },
@@ -456,7 +490,7 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
 }
 
 @Composable
-private fun UploadProgressCard(progress: UploadProgress, onCancel: () -> Unit) {
+private fun TransferProgressCard(verb: String, progress: TransferProgress, onCancel: () -> Unit) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -465,7 +499,7 @@ private fun UploadProgressCard(progress: UploadProgress, onCancel: () -> Unit) {
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(
-                text = "Übertrage ${progress.current} / ${progress.total}: ${progress.currentFile}",
+                text = "$verb ${progress.current} / ${progress.total}: ${progress.fileName}",
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -591,6 +625,7 @@ private fun SendToPcTab(
     onSessionChange: (String) -> Unit,
     onPickPhotos: () -> Unit,
     onPickFiles: () -> Unit,
+    onPickFolder: () -> Unit,
     onSendText: (String) -> Unit,
     readClipboard: () -> String
 ) {
@@ -644,6 +679,11 @@ private fun SendToPcTab(
                         Spacer(Modifier.width(6.dp))
                         Text("Dateien")
                     }
+                }
+                OutlinedButton(onClick = onPickFolder, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.Folder, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Ganzen Ordner")
                 }
                 Text(
                     text = "Tipp: Du kannst Fotos und Links auch direkt aus der Galerie oder dem Browser über „Teilen → WLAN-Brücke“ senden.",
@@ -701,8 +741,10 @@ private fun SendToPcTab(
 private fun OutboxTab(
     items: List<OutboxItem>,
     busyIds: Set<String>,
+    autoSave: Boolean,
     autoAck: Boolean,
     backgroundServiceEnabled: Boolean,
+    onToggleAutoSave: (Boolean) -> Unit,
     onToggleAutoAck: (Boolean) -> Unit,
     onToggleBackgroundService: (Boolean) -> Unit,
     onDownloadAll: () -> Unit,
@@ -720,46 +762,24 @@ private fun OutboxTab(
     ) {
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Nach Speichern am PC abhaken", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            "Verschiebt Datei am PC in „Gesendet“",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(checked = autoAck, onCheckedChange = onToggleAutoAck)
-                }
-            }
-        }
-
-        item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Hintergrund-Empfang im WLAN", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            "Meldet neue PC-Dateien per Benachrichtigung (pausiert mobil)",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = backgroundServiceEnabled,
-                        onCheckedChange = onToggleBackgroundService
+                SwitchRow(
+                    title = "Automatisch speichern",
+                    hint = "Dateien vom PC landen ohne Antippen auf dem Handy",
+                    checked = autoSave,
+                    onCheckedChange = onToggleAutoSave
+                )
+                SwitchRow(
+                    title = "Hintergrund-Empfang im WLAN",
+                    hint = "Empfängt auch bei geschlossener App",
+                    checked = backgroundServiceEnabled,
+                    onCheckedChange = onToggleBackgroundService
+                )
+                if (!autoSave) {
+                    SwitchRow(
+                        title = "Nach dem Speichern am PC abhaken",
+                        hint = "Verschiebt die Datei am PC in „Gesendet“",
+                        checked = autoAck,
+                        onCheckedChange = onToggleAutoAck
                     )
                 }
             }
@@ -876,7 +896,8 @@ private fun OutboxItemCard(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${formatBytes(item.size)} · ${item.createdAt}",
+                            text = listOf(item.folder, formatBytes(item.size), item.createdAt.replace('T', ' '))
+                                .filter { it.isNotEmpty() }.joinToString(" · "),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

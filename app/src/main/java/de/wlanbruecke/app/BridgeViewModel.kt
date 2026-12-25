@@ -12,6 +12,14 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+data class BackupSettings(
+    val enabled: Boolean = false,
+    val videos: Boolean = true,
+    val allAlbums: Boolean = false,
+    val onlyNew: Boolean = false,
+    val lastRunAt: Long = 0
+)
+
 data class BridgeUiState(
     val baseUrl: String = "",
     val isPaired: Boolean = false,
@@ -24,7 +32,13 @@ data class BridgeUiState(
     val requestedTab: Int? = null,
     val outboxItems: List<OutboxItem> = emptyList(),
     val busyItemIds: Set<String> = emptySet(),
-    val uploadProgress: UploadProgress? = null,
+    val uploadProgress: TransferProgress? = null,
+    val downloadProgress: TransferProgress? = null,
+    val autoSave: Boolean = true,
+    val deviceName: String = "",
+    val backup: BackupSettings = BackupSettings(),
+    val backupState: BackupState = BackupState(),
+    val backupPending: Int? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null
 )
@@ -40,7 +54,10 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             isPaired = config.isPaired,
             sessionName = config.lastSession,
             autoAck = config.autoAck,
-            backgroundServiceEnabled = config.backgroundServiceEnabled
+            backgroundServiceEnabled = config.backgroundServiceEnabled,
+            autoSave = config.autoSave,
+            deviceName = config.deviceName,
+            backup = readBackupSettings()
         )
     )
     val uiState: StateFlow<BridgeUiState> = _uiState.asStateFlow()
@@ -48,6 +65,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     private val connection = EventConnection(
         client = client,
         scope = viewModelScope,
+        deviceName = config.deviceName,
         firstRetryMs = 4_000,
         maxRetryMs = 30_000,
         relocate = { finder.relocate(it) },
@@ -62,6 +80,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(wsConnected = false, isOnline = false) }
         }
     )
+    @Volatile
     private var inForeground: Boolean = false
 
     init {
@@ -77,9 +96,35 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
         viewModelScope.launch {
-            BridgeBackgroundService.isRunning.collect { running ->
-                if (!running && !config.backgroundServiceEnabled) {
-                    _uiState.update { it.copy(backgroundServiceEnabled = false) }
+            Downloads.state.collect { state ->
+                val finished = _uiState.value.busyItemIds.isNotEmpty() && state.busyIds.isEmpty()
+                _uiState.update {
+                    it.copy(downloadProgress = state.progress, busyItemIds = state.busyIds)
+                }
+                if (finished) launch(Dispatchers.IO) { loadOutboxInternal() }
+            }
+        }
+        viewModelScope.launch {
+            Downloads.summary.filterNotNull().collect { summary ->
+                showDownloadSummary(summary)
+                Downloads.consumeSummary()
+            }
+        }
+        viewModelScope.launch {
+            PhotoBackup.state.collect { state ->
+                val finished = _uiState.value.backupState.running && !state.running
+                _uiState.update { it.copy(backupState = state, backup = readBackupSettings()) }
+                if (finished) refreshBackupCount()
+            }
+        }
+        viewModelScope.launch {
+            // "Stoppen" in der Benachrichtigung schaltet beides ab.
+            BridgeBackgroundService.isRunning.collect {
+                _uiState.update {
+                    it.copy(
+                        backgroundServiceEnabled = config.backgroundServiceEnabled,
+                        backup = readBackupSettings()
+                    )
                 }
             }
         }
@@ -90,7 +135,8 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isPaired) {
             refreshAll()
             connectIfForeground()
-            if (config.backgroundServiceEnabled && !BridgeBackgroundService.isRunning.value) {
+            refreshBackupCount()
+            if (config.needsService && !BridgeBackgroundService.isRunning.value) {
                 BridgeBackgroundService.start(getApplication())
             }
         }
@@ -110,7 +156,6 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setBackgroundService(enabled: Boolean) {
-        val appContext = getApplication<Application>()
         if (enabled && !_uiState.value.isPaired) {
             _uiState.update { it.copy(errorMessage = "Bitte zuerst mit dem PC koppeln.") }
             return
@@ -126,11 +171,13 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
                 }
             )
         }
-        if (enabled) {
-            BridgeBackgroundService.start(appContext)
-        } else {
-            BridgeBackgroundService.stop(appContext)
-        }
+        applyServiceNeed()
+    }
+
+    /** Startet oder beendet den Dienst, je nachdem, ob ihn noch etwas braucht. */
+    private fun applyServiceNeed() {
+        val context = getApplication<Application>()
+        if (config.needsService) BridgeBackgroundService.start(context) else BridgeBackgroundService.stop(context)
     }
 
     fun updateSessionName(name: String) {
@@ -141,6 +188,60 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleAutoAck(enabled: Boolean) {
         config.autoAck = enabled
         _uiState.update { it.copy(autoAck = enabled) }
+    }
+
+    fun setAutoSave(enabled: Boolean) {
+        config.autoSave = enabled
+        _uiState.update { it.copy(autoSave = enabled) }
+        if (enabled) viewModelScope.launch(Dispatchers.IO) { loadOutboxInternal() }
+    }
+
+    // --- Foto-Sicherung ---
+
+    private fun readBackupSettings() = BackupSettings(
+        enabled = config.backupEnabled,
+        videos = config.backupVideos,
+        allAlbums = config.backupAllAlbums,
+        onlyNew = config.backupSince > 0,
+        lastRunAt = config.lastBackupAt
+    )
+
+    fun setBackupEnabled(enabled: Boolean) {
+        config.backupEnabled = enabled
+        applyServiceNeed()
+        onBackupSettingsChanged()
+    }
+
+    fun setBackupVideos(enabled: Boolean) {
+        config.backupVideos = enabled
+        onBackupSettingsChanged()
+    }
+
+    fun setBackupAllAlbums(enabled: Boolean) {
+        config.backupAllAlbums = enabled
+        onBackupSettingsChanged()
+    }
+
+    fun setBackupOnlyNew(enabled: Boolean) {
+        config.backupSince = if (enabled) System.currentTimeMillis() / 1000 else 0
+        onBackupSettingsChanged()
+    }
+
+    fun backupNow() = BridgeBackgroundService.backupNow(getApplication())
+
+    private fun onBackupSettingsChanged() {
+        _uiState.update { it.copy(backup = readBackupSettings()) }
+        refreshBackupCount()
+        if (config.backupEnabled) backupNow()
+    }
+
+    fun refreshBackupCount() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val backup = PhotoBackup(getApplication(), config, client)
+            val pending = runCatching { backup.countPending() }.getOrNull()
+            backup.close()
+            _uiState.update { it.copy(backupPending = pending) }
+        }
     }
 
     fun clearMessages() {
@@ -196,6 +297,9 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
             BridgeUiState(
                 sessionName = config.lastSession,
                 autoAck = config.autoAck,
+                autoSave = config.autoSave,
+                deviceName = config.deviceName,
+                backup = readBackupSettings(),
                 statusMessage = "Kopplung entfernt."
             )
         }
@@ -230,6 +334,10 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         val pc = config.pairing ?: return
         client.fetchOutbox(pc).onSuccess { items ->
             _uiState.update { it.copy(outboxItems = items, isOnline = true) }
+            // Im Hintergrund übernimmt das der Hintergrund-Empfang.
+            if (inForeground && config.autoSave && MediaSaver.canSave(getApplication())) {
+                Downloads.enqueue(getApplication(), items, automatic = true)
+            }
         }
     }
 
@@ -239,7 +347,7 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Übergibt dem laufenden Dienst nach einer neuen Kopplung den neuen PC. */
     private fun restartBackgroundService() {
-        if (config.backgroundServiceEnabled) BridgeBackgroundService.start(getApplication())
+        if (config.needsService) BridgeBackgroundService.start(getApplication())
     }
 
     private fun closeWebSocket() {
@@ -248,21 +356,28 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun uploadUris(uris: List<Uri>) {
-        if (uris.isEmpty()) return
-        val state = _uiState.value
-        if (!state.isPaired) {
-            _uiState.update {
-                it.copy(errorMessage = "Bitte zuerst mit dem PC koppeln (QR-Code scannen).")
-            }
-            return
-        }
+        if (uris.isEmpty() || !requirePairing()) return
+        UploadService.start(getApplication(), uris, _uiState.value.sessionName.trim())
+    }
 
-        UploadService.start(getApplication(), uris, state.sessionName.trim())
+    fun uploadFolder(tree: Uri) {
+        if (!requirePairing()) return
+        UploadService.startFolder(getApplication(), tree, _uiState.value.sessionName.trim())
+    }
+
+    private fun requirePairing(): Boolean {
+        if (config.isPaired) return true
+        _uiState.update { it.copy(errorMessage = "Bitte zuerst mit dem PC koppeln (QR-Code scannen).") }
+        return false
     }
 
     fun cancelUpload() = UploadService.cancel(getApplication())
 
-    private fun showUploadSummary(summary: UploadSummary) {
+    private fun showUploadSummary(summary: TransferSummary) {
+        if (summary.total == 0) {
+            _uiState.update { it.copy(errorMessage = summary.error) }
+            return
+        }
         val failed = summary.total - summary.success
         _uiState.update {
             it.copy(
@@ -308,46 +423,23 @@ class BridgeViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun downloadItem(item: OutboxItem) = downloadItems(listOf(item))
+    fun downloadItem(item: OutboxItem) = Downloads.enqueue(getApplication(), listOf(item), automatic = false)
 
-    fun downloadAllFiles() = downloadItems(_uiState.value.outboxItems.filter { it.kind != "text" })
+    fun downloadAllFiles() =
+        Downloads.enqueue(getApplication(), _uiState.value.outboxItems, automatic = false)
 
-    private fun downloadItems(items: List<OutboxItem>) {
-        val state = _uiState.value
-        val pc = config.pairing ?: return
-        val pending = items.filter { it.id !in state.busyItemIds }
-        if (pending.isEmpty()) return
-        val appContext = getApplication<Application>()
-        val ids = pending.map { it.id }.toSet()
-        _uiState.update { it.copy(busyItemIds = it.busyItemIds + ids) }
+    fun cancelDownload() = Downloads.cancel()
 
-        viewModelScope.launch(Dispatchers.IO) {
-            val saved = mutableListOf<String>()
-            var lastError: String? = null
-            for (item in pending) {
-                client.downloadOutboxStream(pc, item.id) { stream ->
-                    MediaSaver.saveStream(appContext, item, stream)
-                }.onSuccess { target ->
-                    saved += target
-                    if (_uiState.value.autoAck) {
-                        client.ackOutbox(pc, item.id).onFailure {
-                            lastError = "Gespeichert, aber am PC nicht abgehakt: ${it.message}"
-                        }
-                    }
-                }.onFailure { lastError = "Download fehlgeschlagen: ${it.message}" }
-                _uiState.update { it.copy(busyItemIds = it.busyItemIds - item.id) }
-            }
-            loadOutboxInternal()
-            _uiState.update {
-                it.copy(
-                    statusMessage = when {
-                        saved.isEmpty() -> null
-                        pending.size == 1 -> "Gespeichert: ${saved.single()}"
-                        else -> "${saved.size} von ${pending.size} Datei(en) auf dem Handy gespeichert."
-                    },
-                    errorMessage = lastError
-                )
-            }
+    private fun showDownloadSummary(summary: TransferSummary) {
+        _uiState.update {
+            it.copy(
+                statusMessage = when {
+                    summary.success == 0 -> null
+                    summary.total == 1 -> "Gespeichert: ${summary.detail}"
+                    else -> "${summary.success} von ${summary.total} Datei(en) auf dem Handy gespeichert."
+                },
+                errorMessage = summary.error
+            )
         }
     }
 
