@@ -139,6 +139,12 @@ jobs:
           tag_name: v${{ env.VERSION }}
           target_commitish: ${{ github.sha }}
           name: WLAN-Brücke v${{ env.VERSION }}
+          # Ohne eigenen Text zeigt GitHub im Release die letzte Commit-Nachricht an.
+          body: |
+            **Windows:** `.exe` herunterladen und starten.
+            **Android:** `.apk` herunterladen und installieren.
+
+            Anleitung: [README](https://github.com/${{ github.repository }}#readme)
           files: |
             WLAN-Bruecke-v${{ env.VERSION }}.apk
             WLAN-Bruecke-v${{ env.VERSION }}.exe
