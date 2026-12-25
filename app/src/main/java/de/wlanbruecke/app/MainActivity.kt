@@ -1,6 +1,7 @@
 package de.wlanbruecke.app
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -295,6 +296,15 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
         if (tree != null) viewModel.uploadFolder(tree)
     }
 
+    /** Einige abgespeckte Android-Versionen haben keinen Datei-Dialog. */
+    fun openPicker(launch: () -> Unit) {
+        try {
+            launch()
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(context, "Dieses Handy hat keine Datei-Auswahl.", Toast.LENGTH_LONG).show()
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -422,8 +432,8 @@ fun WlanBrueckeApp(viewModel: BridgeViewModel) {
                                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
                         },
-                        onPickFiles = { filePicker.launch(arrayOf("*/*")) },
-                        onPickFolder = { folderPicker.launch(null) },
+                        onPickFiles = { openPicker { filePicker.launch(arrayOf("*/*")) } },
+                        onPickFolder = { openPicker { folderPicker.launch(null) } },
                         onSendText = { viewModel.sendText(it) },
                         readClipboard = { readFromClipboard(context) }
                     )
