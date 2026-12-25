@@ -210,7 +210,20 @@ config = ConfigManager(CONFIG_PATH)
 # Hilfsfunktionen (Netzwerk, Dateinamen, Bildverarbeitung)
 # ==============================================================================
 
+_ip_cache: tuple[float, list[str]] = (0.0, [])
+
+
 def get_local_ipv4_candidates() -> list[str]:
+    """Eigene Adressen, die wahrscheinlichste zuerst; für 5 Sekunden zwischengespeichert."""
+    global _ip_cache
+    checked_at, known = _ip_cache
+    if not known or time.monotonic() - checked_at > 5:
+        known = _find_local_ipv4_candidates()
+        _ip_cache = (time.monotonic(), known)
+    return list(known)
+
+
+def _find_local_ipv4_candidates() -> list[str]:
     ips: list[str] = []
     routed_ip = ""
     try:

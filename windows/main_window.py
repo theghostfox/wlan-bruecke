@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 import queue
 import threading
+import time
 from tkinter import filedialog
 from typing import Any, Callable
 
@@ -22,6 +23,7 @@ from tkinterdnd2 import DND_FILES, TkinterDnD
 import windows_integration as winint
 
 POLL_MS = 150
+REFRESH_SECONDS = 0.5  # während einer großen Sicherung ändert sich ständig etwas
 MAX_ROWS = 40
 
 ACCENT = "#2563EB"
@@ -85,6 +87,72 @@ def group_outbox(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def small_button(parent: Any, text: str, command: Callable, main: bool = False) -> ctk.CTkButton:
+    return ctk.CTkButton(
+        parent, text=text, command=command, height=34 if main else 28, width=60,
+        corner_radius=8, font=ctk.CTkFont(size=13 if main else 12),
+        fg_color=ACCENT if main else SUBTLE,
+        hover_color=ACCENT_HOVER if main else SUBTLE_HOVER,
+        text_color="#FFFFFF" if main else TEXT,
+    )
+
+
+Row = tuple[str, str, str, Callable[[], None]]  # Titel, Zusatz, Knopf, Aktion
+
+
+class RowList(ctk.CTkScrollableFrame):
+    """Liste, die vorhandene Zeilen weiterverwendet, damit sie beim Ändern nicht flackert."""
+
+    def __init__(self, parent: Any, empty_text: str) -> None:
+        super().__init__(
+            parent, fg_color=CARD, corner_radius=12,
+            scrollbar_button_color=SUBTLE, scrollbar_button_hover_color=SUBTLE_HOVER,
+        )
+        self._rows: list[tuple[Any, ctk.CTkLabel, ctk.CTkLabel, ctk.CTkButton]] = []
+        self._empty = ctk.CTkLabel(
+            self, text=empty_text, text_color=MUTED, justify="left", wraplength=260,
+            font=ctk.CTkFont(size=13),
+        )
+        self._more = ctk.CTkLabel(self, text="", text_color=MUTED, font=ctk.CTkFont(size=12))
+
+    def show(self, rows: list[Row]) -> None:
+        self._empty.pack_forget()
+        self._more.pack_forget()
+        shown = rows[:MAX_ROWS]
+        while len(self._rows) < len(shown):
+            self._rows.append(self._new_row())
+        for line, *_ in self._rows[len(shown):]:
+            line.destroy()
+        del self._rows[len(shown):]
+        for (_, title, detail, button), (text, extra, action, command) in zip(self._rows, shown):
+            title.configure(text=shorten(text, 28))
+            detail.configure(text=extra)
+            button.configure(text=action, command=command)
+        if not rows:
+            self._empty.pack(anchor="w", padx=8, pady=10)
+        if len(rows) > MAX_ROWS:
+            self._more.configure(text=f"… und {len(rows) - MAX_ROWS} weitere")
+            self._more.pack(anchor="w", padx=8, pady=6)
+
+    def _new_row(self) -> tuple[Any, ctk.CTkLabel, ctk.CTkLabel, ctk.CTkButton]:
+        line = ctk.CTkFrame(self, fg_color="transparent")
+        line.pack(fill="x", pady=3, padx=4)
+        # Zuerst der Knopf: So verdrängt ihn auch ein langer Name nicht.
+        button = small_button(line, "", lambda: None)
+        button.pack(side="right", padx=(8, 0))
+        texts = ctk.CTkFrame(line, fg_color="transparent")
+        texts.pack(side="left", fill="x", expand=True)
+        title = ctk.CTkLabel(
+            texts, text="", anchor="w", height=18, font=ctk.CTkFont(size=13), text_color=TEXT
+        )
+        title.pack(fill="x")
+        detail = ctk.CTkLabel(
+            texts, text="", anchor="w", height=16, font=ctk.CTkFont(size=11), text_color=MUTED
+        )
+        detail.pack(fill="x")
+        return line, title, detail, button
+
+
 class MainWindow(ctk.CTk, TkinterDnD.DnDWrapper):
     """bridge ist das Modul wlan_bruecke; es stellt Daten und Aktionen bereit."""
 
@@ -96,6 +164,7 @@ class MainWindow(ctk.CTk, TkinterDnD.DnDWrapper):
         self._shown_outbox: Any = None
         self._shown_history: Any = None
         self._shown_link = ""
+        self._refreshed_at = 0.0
 
         self.title("WLAN-Brücke")
         self.geometry("940x640")
@@ -130,7 +199,11 @@ class MainWindow(ctk.CTk, TkinterDnD.DnDWrapper):
         self.after(POLL_MS, self._poll)
         while not self._commands.empty():
             self._commands.get()()
-        if self.winfo_viewable() and self.bridge.ui_changed.is_set():
+        if (
+            self.winfo_viewable()
+            and self.bridge.ui_changed.is_set()
+            and time.monotonic() - self._refreshed_at > REFRESH_SECONDS
+        ):
             self.bridge.ui_changed.clear()
             self._refresh()
 
@@ -243,107 +316,55 @@ class MainWindow(ctk.CTk, TkinterDnD.DnDWrapper):
             ("Ordner wählen…", self._pick_folder),
             ("Zwischenablage senden", self.bridge.send_clipboard_to_phone),
         ):
-            self._button(buttons, text, command, main=True).pack(side="left", padx=5)
+            small_button(buttons, text, command, main=True).pack(side="left", padx=5)
 
         self._outbox_list = self._list_card(
-            page, 0, "Wartet auf das Handy", lambda: self.bridge.config.outbox_dir
+            page, 0, "Wartet auf das Handy", lambda: self.bridge.config.outbox_dir,
+            "Nichts zu tun. Was du oben hineinziehst, erscheint hier, bis das Handy es "
+            "gespeichert hat.",
         )
         self._history_list = self._list_card(
-            page, 1, "Zuletzt empfangen", lambda: self.bridge.config.inbox_dir
+            page, 1, "Zuletzt empfangen", lambda: self.bridge.config.inbox_dir,
+            "Noch nichts empfangen. Am Handy in einer beliebigen App auf „Teilen“ und "
+            "dann auf „WLAN-Brücke“ tippen.",
         )
         return page
 
     def _list_card(
-        self, page: Any, column: int, title: str, folder: Callable[[], Path]
-    ) -> ctk.CTkScrollableFrame:
+        self, page: Any, column: int, title: str, folder: Callable[[], Path], empty_text: str
+    ) -> RowList:
         header = ctk.CTkFrame(page, fg_color="transparent")
         pad = (0, 8) if column == 0 else (8, 0)
         header.grid(row=1, column=column, sticky="ew", pady=(18, 6), padx=pad)
         ctk.CTkLabel(
             header, text=title, font=ctk.CTkFont(size=15, weight="bold"), text_color=TEXT
         ).pack(side="left")
-        self._button(
+        small_button(
             header, "Ordner öffnen", lambda: self.bridge.open_path_in_explorer(folder())
         ).pack(side="right")
-        box = ctk.CTkScrollableFrame(
-            page, fg_color=CARD, corner_radius=12,
-            scrollbar_button_color=SUBTLE, scrollbar_button_hover_color=SUBTLE_HOVER,
-        )
+        box = RowList(page, empty_text)
         box.grid(row=2, column=column, sticky="nsew", padx=pad)
         return box
 
-    @staticmethod
-    def _button(parent: Any, text: str, command: Callable, main: bool = False) -> ctk.CTkButton:
-        return ctk.CTkButton(
-            parent, text=text, command=command, height=34 if main else 28, width=60,
-            corner_radius=8, font=ctk.CTkFont(size=13 if main else 12),
-            fg_color=ACCENT if main else SUBTLE,
-            hover_color=ACCENT_HOVER if main else SUBTLE_HOVER,
-            text_color="#FFFFFF" if main else TEXT,
-        )
-
-    def _fill_list(
-        self,
-        box: ctk.CTkScrollableFrame,
-        rows: list[tuple[str, str, str, Callable[[], None]]],
-        empty_text: str,
-    ) -> None:
-        for child in box.winfo_children():
-            child.destroy()
-        if not rows:
-            ctk.CTkLabel(
-                box, text=empty_text, text_color=MUTED, justify="left", wraplength=260,
-                font=ctk.CTkFont(size=13),
-            ).pack(anchor="w", padx=8, pady=10)
-        for title, detail, action, command in rows[:MAX_ROWS]:
-            line = ctk.CTkFrame(box, fg_color="transparent")
-            line.pack(fill="x", pady=3, padx=4)
-            # Zuerst der Knopf: So verdrängt ihn auch ein langer Name nicht.
-            self._button(line, action, command).pack(side="right", padx=(8, 0))
-            text = ctk.CTkFrame(line, fg_color="transparent")
-            text.pack(side="left", fill="x", expand=True)
-            ctk.CTkLabel(
-                text, text=shorten(title, 28), anchor="w", height=18,
-                font=ctk.CTkFont(size=13), text_color=TEXT,
-            ).pack(fill="x")
-            ctk.CTkLabel(
-                text, text=detail, anchor="w", height=16,
-                font=ctk.CTkFont(size=11), text_color=MUTED,
-            ).pack(fill="x")
-        if len(rows) > MAX_ROWS:
-            ctk.CTkLabel(
-                box, text=f"… und {len(rows) - MAX_ROWS} weitere", text_color=MUTED,
-                font=ctk.CTkFont(size=12),
-            ).pack(anchor="w", padx=8, pady=6)
-
     def _refresh(self) -> None:
+        self._refreshed_at = time.monotonic()
         self._refresh_status()
         self._refresh_pairing()
 
         outbox = list(self.bridge.outbox_manager.latest)
         if outbox != self._shown_outbox:
             self._shown_outbox = outbox
-            self._fill_list(
-                self._outbox_list,
-                [
-                    (row["title"], row["detail"], "Entfernen", lambda ids=row["ids"]: self._remove(ids))
-                    for row in group_outbox(outbox)
-                ],
-                "Nichts zu tun. Was du oben hineinziehst, erscheint hier, bis das Handy es "
-                "gespeichert hat.",
-            )
+            self._outbox_list.show([
+                (row["title"], row["detail"], "Entfernen", lambda ids=row["ids"]: self._remove(ids))
+                for row in group_outbox(outbox)
+            ])
 
         entries = self.bridge.history.entries()
         if entries != self._shown_history:
             self._shown_history = entries
-            self._fill_list(
-                self._history_list,
-                [self._history_row(entry) for entry in entries],
-                "Noch nichts empfangen. Am Handy in einer beliebigen App auf „Teilen“ und "
-                "dann auf „WLAN-Brücke“ tippen.",
-            )
+            self._history_list.show([self._history_row(entry) for entry in entries])
 
-    def _history_row(self, entry: dict[str, Any]) -> tuple[str, str, str, Callable[[], None]]:
+    def _history_row(self, entry: dict[str, Any]) -> Row:
         path = Path(entry["path"])
         detail = format_time(entry["time"])
         title = entry["title"]
@@ -449,7 +470,7 @@ class MainWindow(ctk.CTk, TkinterDnD.DnDWrapper):
             button_hover_color=SUBTLE_HOVER, text_color=TEXT,
         )
         self._ip_menu.pack(side="left", padx=(0, 8))
-        self._button(row, "Link kopieren", self._copy_link).pack(side="left")
+        small_button(row, "Link kopieren", self._copy_link).pack(side="left")
         ctk.CTkLabel(
             page, justify="left", text_color=MUTED, font=ctk.CTkFont(size=12),
             text="Findet die App den PC nicht, hier eine andere Adresse wählen und neu scannen.",
@@ -507,8 +528,8 @@ class MainWindow(ctk.CTk, TkinterDnD.DnDWrapper):
         self._base_dir.pack(fill="x", padx=14, pady=(10, 0))
         row = ctk.CTkFrame(section, fg_color="transparent")
         row.pack(anchor="w", padx=14, pady=(6, 12))
-        self._button(row, "Ändern…", self._change_base_dir).pack(side="left", padx=(0, 6))
-        self._button(
+        small_button(row, "Ändern…", self._change_base_dir).pack(side="left", padx=(0, 6))
+        small_button(
             row, "Öffnen", lambda: self.bridge.open_path_in_explorer(config.base_dir)
         ).pack(side="left")
 
@@ -541,17 +562,17 @@ class MainWindow(ctk.CTk, TkinterDnD.DnDWrapper):
                      *option("strip_exif_backup", False))
         row = ctk.CTkFrame(section, fg_color="transparent")
         row.pack(anchor="w", padx=14, pady=(2, 12))
-        self._button(row, "Ordner öffnen", self._open_backup).pack(side="left", padx=(0, 6))
-        self._button(row, "Am PC gelöschte Fotos erneut sichern", self._forget_deleted).pack(side="left")
+        small_button(row, "Ordner öffnen", self._open_backup).pack(side="left", padx=(0, 6))
+        small_button(row, "Am PC gelöschte Fotos erneut sichern", self._forget_deleted).pack(side="left")
 
         section = self._section(page, "Sicherheit und Erweitertes")
         row = ctk.CTkFrame(section, fg_color="transparent")
         row.pack(anchor="w", padx=14, pady=12)
-        self._button(row, "Neues Token erzeugen…", self._in_thread(self.bridge.renew_token)).pack(
+        small_button(row, "Neues Token erzeugen…", self._in_thread(self.bridge.renew_token)).pack(
             side="left", padx=(0, 6))
-        self._button(row, "config.json", lambda: self.bridge.open_path_in_explorer(
+        small_button(row, "config.json", lambda: self.bridge.open_path_in_explorer(
             self.bridge.CONFIG_PATH)).pack(side="left", padx=(0, 6))
-        self._button(row, "Protokoll", lambda: self.bridge.open_path_in_explorer(
+        small_button(row, "Protokoll", lambda: self.bridge.open_path_in_explorer(
             self.bridge.LOG_PATH)).pack(side="left")
 
         ctk.CTkLabel(
